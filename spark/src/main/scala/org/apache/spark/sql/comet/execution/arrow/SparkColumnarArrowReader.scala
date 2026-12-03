@@ -26,11 +26,11 @@ import org.apache.spark.rdd.InputFileBlockHolder
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
- * Converts Spark column batches to Arrow for native consumers. Normally the reader copies
- * and coalesces values up to the configured batch size before a producer may reuse its input.
- * For an opted-in, single binary column from Spark's Arrow cache, it retains the decoded
- * payload instead and emits one source batch or slice at a time. Both paths honor input-file
- * boundaries for expressions that read [[InputFileBlockHolder]].
+ * Converts Spark column batches to Arrow for native consumers. Normally the reader copies and
+ * coalesces values up to the configured batch size before a producer may reuse its input. For an
+ * opted-in, single binary column from Spark's Arrow cache, it retains the decoded payload instead
+ * and emits one source batch or slice at a time. Both paths honor input-file boundaries for
+ * expressions that read [[InputFileBlockHolder]].
  */
 private[comet] class SparkColumnarArrowReader(
     allocator: BufferAllocator,

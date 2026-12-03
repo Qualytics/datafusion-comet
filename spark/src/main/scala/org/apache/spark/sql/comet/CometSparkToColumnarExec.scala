@@ -32,8 +32,10 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.comet.execution.arrow.{CometArrowStream, CometNativeArrowSource, RowArrowReader, SparkColumnarArrowReader}
 import org.apache.spark.sql.comet.util.Utils
 import org.apache.spark.sql.execution.{RowToColumnarTransition, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.QueryStageExec
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{CalendarIntervalType, DataType}
+import org.apache.spark.sql.types.{BinaryType, CalendarIntervalType, DataType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import org.apache.comet.{CometConf, DataTypeSupport}
@@ -68,6 +70,9 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "numInputRows" -> SQLMetrics.createMetric(sparkContext, "number of input rows"),
+    "zeroCopyBatches" -> SQLMetrics.createMetric(
+      sparkContext,
+      "binary batches retaining Spark cache payloads"),
     "numOutputBatches" -> SQLMetrics.createMetric(sparkContext, "number of output batches"),
     "conversionTime" -> SQLMetrics.createNanoTimingMetric(
       sparkContext,
@@ -94,6 +99,19 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
     }
 
     if (child.supportsColumnar) {
+      def cacheScan(plan: SparkPlan): Boolean = plan match {
+        case _: InMemoryTableScanExec => true
+        case stage: QueryStageExec => cacheScan(stage.plan)
+        case _ => false
+      }
+      val zeroCopyBatches =
+        if (CometConf.COMET_CACHE_BINARY_ZERO_COPY_ENABLED.get(conf) &&
+          sparkSchema.fields.length == 1 && sparkSchema.fields.head.dataType == BinaryType &&
+          cacheScan(child)) {
+          Some(longMetric("zeroCopyBatches"))
+        } else {
+          None
+        }
       child.executeColumnar().mapPartitionsInternal { sparkBatches =>
         val arrowSchema = Utils.toArrowSchema(sparkSchema, CometArrowStream.NATIVE_TIMEZONE)
         consume(
@@ -106,7 +124,8 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
                 sparkBatches,
                 (b: ColumnarBatch) => numInputRows.add(b.numRows().toLong)),
             maxRecordsPerBatch,
-            onConversionNs))
+            onConversionNs,
+            zeroCopyBatches.map(metric => () => metric += 1)))
       }
     } else {
       child.execute().mapPartitionsInternal { rowIter =>

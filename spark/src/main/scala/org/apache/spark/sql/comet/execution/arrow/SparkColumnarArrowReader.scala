@@ -26,22 +26,19 @@ import org.apache.spark.rdd.InputFileBlockHolder
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
- * `ArrowReader` over an iterator of Spark-side `ColumnarBatch`es (not Arrow-backed). Each
- * `loadNextBatch` fills the reader's stable VSR with up to `maxRecordsPerBatch` rows via
- * `ArrowWriter.writeColumns`, slicing a large Spark batch and appending consecutive small ones,
- * so the output batches are full whatever size the source produces: Spark's vectorized Parquet
- * reader emits 4096 rows a batch and its in-memory cache 10000. Spark's `ColumnVector`
- * implementations aren't Arrow buffers, so this reader necessarily copies element values into
- * Arrow format. Each Spark batch is copied before the next is requested, since producers reuse
- * them, and batches are not combined across input-file boundaries, since Spark evaluates
- * `input_file_*` expressions from the current [[InputFileBlockHolder]].
+ * Converts Spark column batches to Arrow for native consumers. Normally the reader copies
+ * and coalesces values up to the configured batch size before a producer may reuse its input.
+ * For an opted-in, single binary column from Spark's Arrow cache, it retains the decoded
+ * payload instead and emits one source batch or slice at a time. Both paths honor input-file
+ * boundaries for expressions that read [[InputFileBlockHolder]].
  */
 private[comet] class SparkColumnarArrowReader(
     allocator: BufferAllocator,
     arrowSchema: Schema,
     source: Iterator[ColumnarBatch],
     maxRecordsPerBatch: Int,
-    onConversionNs: Long => Unit = _ => ())
+    onConversionNs: Long => Unit = _ => (),
+    onZeroCopyBatch: Option[() => Unit] = None)
     extends ArrowReader(allocator) {
 
   private var current: ColumnarBatch = _
@@ -105,6 +102,17 @@ private[comet] class SparkColumnarArrowReader(
     // Pulling the next source batch is the producer's time, not conversion time.
     var conversionNs = 0L
     var startNs = System.nanoTime()
+    val remaining = math.min(batchSize, current.numRows() - rowsConsumedInCurrent)
+    if (onZeroCopyBatch.isDefined && SparkBinaryBufferBridge.load(
+        current,
+        rowsConsumedInCurrent,
+        remaining,
+        getVectorSchemaRoot)) {
+      rowsConsumedInCurrent += remaining
+      onConversionNs(System.nanoTime() - startNs)
+      onZeroCopyBatch.get.apply()
+      return true
+    }
     val writer = ArrowWriter.create(getVectorSchemaRoot, batchSize)
     var rowsProduced = 0
     var more = true

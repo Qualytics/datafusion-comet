@@ -312,6 +312,14 @@ object CometConf extends ShimCometConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_CACHE_BINARY_ZERO_COPY_ENABLED: ConfigEntry[Boolean] =
+    conf("spark.comet.convert.inMemoryCache.binaryZeroCopy.enabled")
+      .category(CATEGORY_EXEC)
+      .doc("Retain the decoded payload of a single binary column from Spark's Arrow cache " +
+        "when converting the cached scan to Comet.")
+      .booleanConf
+      .createWithDefault(false)
+
   val COMET_CONVERT_FROM_RDD_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.rdd.enabled")
       .category(CATEGORY_EXEC)

@@ -73,7 +73,10 @@ private[spark] class CometExecRDD(
     // Set by a contrib leaf scan (e.g. the Delta contrib's `CometDeltaNativeScanExec`) that
     // builds this RDD directly, bypassing `CometNativeExec.executeColumnarWithContext`'s own
     // `ctx.hasScanInput` check, so it reports task input metrics without subclassing this RDD.
-    reportScanInputMetrics: Boolean = false)
+    reportScanInputMetrics: Boolean = false,
+    // The Hadoop configuration of each native Parquet scan that reads through the JVM, by the
+    // scan operator's plan_id. See `CometNativeScanExec.rangeReaderConf`.
+    rangeReaderConfs: Map[Int, Broadcast[SerializableConfiguration]] = Map.empty)
     extends RDD[ColumnarBatch](sc, inputRDDs.map(rdd => new OneToOneDependency(rdd))) {
 
   // Determine partition count: from inputs if available, otherwise from parameter
@@ -153,7 +156,8 @@ private[spark] class CometExecRDD(
       encryptedFilePaths,
       shuffleBlockIters,
       taskFilePaths = partition.filePaths,
-      outputTypes = outputTypes)
+      outputTypes = outputTypes,
+      rangeReaderConfs = rangeReaderConfs)
 
     // Register ScalarSubqueries so native code can look them up
     subqueries.foreach(sub => CometScalarSubquery.setSubquery(it.id, sub))
@@ -248,7 +252,9 @@ object CometExecRDD {
       shuffleScanIndices: Set[Int] = Set.empty,
       perPartitionFilePaths: Array[Seq[String]] = Array.empty,
       outputTypes: Seq[DataType] = Seq.empty,
-      reportScanInputMetrics: Boolean = false): CometExecRDD = {
+      reportScanInputMetrics: Boolean = false,
+      rangeReaderConfs: Map[Int, Broadcast[SerializableConfiguration]] = Map.empty)
+      : CometExecRDD = {
     // scalastyle:on
 
     new CometExecRDD(
@@ -267,6 +273,7 @@ object CometExecRDD {
       shuffleScanIndices,
       perPartitionFilePaths,
       outputTypes,
-      reportScanInputMetrics)
+      reportScanInputMetrics,
+      rangeReaderConfs)
   }
 }

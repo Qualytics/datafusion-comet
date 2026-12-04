@@ -117,7 +117,7 @@ fn plan_delta_spark_scan(
     check_same_object_store_authority(&spark_partition.partitioned_file)?;
 
     let (object_store_url, object_store_backend, mut files) =
-        planner.prepare_scan_store_and_files(common, &spark_partition)?;
+        planner.prepare_scan_store_and_files(common, &spark_partition, None)?;
 
     // Translate deletion vectors into per-file ParquetAccessPlans so deleted
     // rows are skipped inside the reader (composing, by intersection, with
@@ -190,14 +190,17 @@ fn plan_delta_spark_scan(
             "Delta partition resolved {store_references} store references with {memo_hits} memo hits"
         );
         files = crate::execution::jni_api::get_runtime().block_on(
-            crate::execution::delta_dv::attach_access_plans(runtime_env, dv_files),
+            crate::execution::delta_dv::attach_access_plans(
+                runtime_env,
+                &object_store_url,
+                dv_files,
+            ),
         )?;
     }
 
     // `true`: Delta data files may predate the table (e.g. converted or imported parquet) or
     // be written with LEGACY rebase modes, and only each file's own footer metadata can say so
-    // -- resolve the datetime calendar-rebase policy per file rather than inheriting
-    // NativeScan's documented no-rebase behavior (see datetime_rebase.rs). The session read
+    // -- resolve the datetime calendar-rebase policy per file (see datetime_rebase.rs). The session read
     // modes forwarded in delta_common cover files whose metadata does not decide (converted
     // non-Spark parquet); absent delta_common (defensive -- the injector always sets it)
     // degrades to empty modes, i.e. the EXCEPTION refuse-ancient posture.

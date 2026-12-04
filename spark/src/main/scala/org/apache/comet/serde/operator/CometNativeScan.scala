@@ -26,10 +26,11 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getExistenceDefaultValues
 import org.apache.spark.sql.comet.{CometNativeExec, CometNativeScanExec, CometScanExec, CometScanUtils}
 import org.apache.spark.sql.execution.FileSourceScanExec
-import org.apache.spark.sql.execution.datasources.parquet.ParquetUtils
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetOptions, ParquetUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructField, StructType}
 
@@ -244,6 +245,9 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       childOp: OperatorOuterClass.Operator*): Option[OperatorOuterClass.Operator] = {
     val hadoopConf =
       scan.relation.sparkSession.sessionState.newHadoopConfWithOptions(scan.relation.options)
+    // Schemes this scan reads through Hadoop's FileSystem API. They are set aside before the
+    // native store checks below, which do not apply to them.
+    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
     // The root paths can miss a file, e.g. a catalog partition located outside the table, so
     // check the listed files. The static partitions are a superset of what DPP keeps.
     val multiStoreReason = CometScanUtils.multiStoreFallbackReason(
@@ -251,7 +255,8 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       scan.selectedPartitions.view.flatMap(_.files.view.map(_.getPath.toUri)),
       NativeConfig.resolveS3CompliantSchemes(hadoopConf),
       NativeConfig.resolveLibhdfsSchemes(hadoopConf),
-      scan.bucketedScan)
+      scan.bucketedScan,
+      jvmSchemes)
     if (multiStoreReason.nonEmpty) {
       // CometExecRule falls back to the wrapped scan, so tag it too for the explain output.
       withFallbackReason(scan, multiStoreReason.get)
@@ -265,7 +270,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     // don't depend on DPP.
     val fileUris = scan.selectedPartitions.view.flatMap(_.files).map(_.getPath.toUri)
     val objectStoreOptions =
-      NativeConfig.extractScanObjectStoreOptions(hadoopConf, fileUris) match {
+      NativeConfig.extractScanObjectStoreOptions(hadoopConf, fileUris, jvmSchemes) match {
         case Right(options) => options
         case Left(reason) =>
           // CometExecRule falls back to the wrapped Spark scan, so it carries the reason too.
@@ -286,6 +291,12 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       hadoopConf = hadoopConf,
       conf = scan.conf) match {
       case Some(commonBuilder) =>
+        // The modes Spark's reader falls back to for a file whose metadata does not say which
+        // calendar its dates and timestamps were written in.
+        val parquetOptions =
+          new ParquetOptions(CaseInsensitiveMap(scan.relation.options), scan.conf)
+        commonBuilder.setDatetimeRebaseModeInRead(parquetOptions.datetimeRebaseModeInRead)
+        commonBuilder.setInt96RebaseModeInRead(parquetOptions.int96RebaseModeInRead)
         // Sink operators don't have children
         builder.clearChildren()
         val nativeScanBuilder = OperatorOuterClass.NativeScan.newBuilder()

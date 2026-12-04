@@ -171,6 +171,8 @@ allowed_expr+="|^org/apache/spark/sql/execution/$"
 allowed_expr+="|^org/apache/spark/sql/execution/python/$"
 allowed_expr+="|^org/apache/spark/sql/execution/python/CometColumnarPythonInput.*$"
 allowed_expr+="|^org/apache/spark/sql/execution/python/CometArrowPythonRunner.*$"
+# The worker handle type varies with Spark and lives alongside the version-specific Python runner.
+allowed_expr+="|^org/apache/spark/sql/execution/python/CometPythonWorkerShim[$]?[.]class$"
 # Builds Spark's PythonException for native Python UDFs. PySpark 4.1 recognizes it only when
 # one of its stack frames is in this package.
 allowed_expr+="|^org/apache/spark/sql/execution/python/CometPythonException.*$"
@@ -190,6 +192,7 @@ allowed_expr+="|^scala/util/"
 # Source-only exceptions apply to the optional sources artifact, not the main list.
 sources_allowed_expr="${allowed_expr}"
 sources_allowed_expr+="|^org/apache/spark/Plugins\.scala$"
+sources_allowed_expr+="|^org/apache/spark/sql/execution/python/CometPythonWorkerShim[.]scala$"
 sources_allowed_expr+="|^org/apache/spark/shuffle/sort/RowPartition\.scala$"
 sources_allowed_expr+="|^module-info\.java$"
 sources_allowed_expr+=")"

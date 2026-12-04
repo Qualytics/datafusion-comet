@@ -1044,6 +1044,7 @@ pub(crate) fn prepare_scan_object_store(
     url: String,
     object_store_configs: &HashMap<String, String>,
     jvm_reader: Option<&Arc<dyn RangeReader>>,
+    jvm_file_lengths: &[(&str, u64)],
 ) -> Result<(ObjectStoreUrl, Path, ObjectStoreBackend), ExecutionError> {
     if let Some(parsed) = jvm_scan_url(&url, object_store_configs)? {
         let reader = jvm_reader.ok_or_else(|| {
@@ -1055,7 +1056,17 @@ pub(crate) fn prepare_scan_object_store(
         })?;
         let path = Path::from_url_path(parsed.path())
             .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
-        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader))?;
+        // The lengths the scan has for the files this store serves, keyed as DataFusion asks
+        // for them. A file whose URL does not parse is left out and costs one status call.
+        let known_lengths = jvm_file_lengths
+            .iter()
+            .filter_map(|(file, length)| {
+                let file = jvm_scan_url(file, object_store_configs).ok()??;
+                let location = Path::from_url_path(file.path()).ok()?;
+                Some((location, *length))
+            })
+            .collect();
+        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader), known_lengths)?;
         let object_store_url = store.registration_url().clone();
         runtime_env.register_object_store(object_store_url.as_ref(), Arc::new(store));
         // Like libhdfs, the JVM has its own range-read API whatever the scheme looks like.

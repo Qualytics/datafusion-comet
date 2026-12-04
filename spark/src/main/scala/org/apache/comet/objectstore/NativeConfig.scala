@@ -170,6 +170,13 @@ object NativeConfig {
   def resolveJvmSchemes(hadoopConf: Configuration): Set[String] =
     parseSchemeSet(hadoopConf.get(COMET_JVM_SCHEMES_KEY))
 
+  /**
+   * The schemes a planned scan reads through the JVM: the list its plan carries in its object
+   * store options, which is the one native reads.
+   */
+  def plannedJvmSchemes(objectStoreOptions: java.util.Map[String, String]): Set[String] =
+    parseSchemeSet(objectStoreOptions.get(COMET_JVM_SCHEMES_KEY))
+
   /** The scheme of a file path as Spark renders it (`scheme:/path` or `scheme://authority/`). */
   def schemeOfPath(path: String): Option[String] = {
     val colon = path.indexOf(':')
@@ -234,6 +241,9 @@ object NativeConfig {
    *
    * A scheme in `jvmSchemes`, which only the native Parquet scan passes, is read through the JVM:
    * it is decided first, on the scheme as written, and keeps its spelling like a libhdfs scheme.
+   * Hadoop reads the whole authority, so the key of such a scheme keeps the user info (the
+   * container of `wasbs://container@account/`), without a password because the key is shown in
+   * messages. Native rejects a partition whose files differ only in password.
    */
   def objectStoreKey(
       uri: URI,
@@ -245,7 +255,10 @@ object NativeConfig {
       if (scheme == "abfs" || scheme == "abfss") authorityWithoutPassword(uri)
       else hostAndPort(uri)
     if (jvmSchemes.contains(scheme)) {
-      return ObjectStoreKey(s"$scheme://$authority", isLibhdfs = false, isJvm = true)
+      return ObjectStoreKey(
+        s"$scheme://${authorityWithoutPassword(uri)}",
+        isLibhdfs = false,
+        isJvm = true)
     }
     val isLibhdfs = libhdfsSchemes.contains(scheme)
     val isS3Alias = !isLibhdfs &&

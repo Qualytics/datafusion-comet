@@ -254,11 +254,16 @@ case class CometNativeScanExec(
    * FileSystem from a broadcast one. It is the session's configuration with the relation's
    * options, which the object store options in the plan are derived from but do not carry in
    * full.
+   *
+   * The list is the one the plan was built with, which native reads from the plan's object store
+   * options too, not the session's when the scan executes: the two sides must agree on which
+   * files are read through the JVM.
    */
   @transient lazy val rangeReaderConf: Option[(Int, Broadcast[SerializableConfiguration])] = {
     val hadoopConf = relation.sparkSession.sessionState
       .newHadoopConfWithOptions(relation.options)
-    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
+    val jvmSchemes =
+      NativeConfig.plannedJvmSchemes(nativeOp.getNativeScan.getCommon.getObjectStoreOptionsMap)
     val readsThroughJvm = jvmSchemes.nonEmpty && perPartitionFilePaths.exists(
       _.exists(path => NativeConfig.schemeOfPath(path).exists(jvmSchemes.contains)))
     if (readsThroughJvm) {

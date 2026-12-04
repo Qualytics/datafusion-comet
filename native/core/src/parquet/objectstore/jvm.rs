@@ -44,7 +44,8 @@ use object_store::{
 use url::Url;
 
 use crate::execution::operators::ExecutionError;
-use crate::parquet::parquet_support::{object_store_authority, scheme_in_list};
+use crate::parquet::objectstore::url_redaction::{authority_without_password, display_authority};
+use crate::parquet::parquet_support::scheme_in_list;
 
 const STORE: &str = "JVM";
 
@@ -66,34 +67,50 @@ pub(crate) fn is_jvm_scheme(url: &Url, object_store_configs: &HashMap<String, St
 /// out of the process-wide store cache, and [`Self::registration_url`] is unique to the instance,
 /// so another scan or task attempt that reads the same authority gets its own store.
 pub(crate) struct JvmObjectStore {
-    /// `scheme://authority` of the files, as the scan wrote them.
+    /// `scheme://authority` of the files, as the scan wrote them: Hadoop reads the whole
+    /// authority, user info included (the container of `wasbs://container@account/`).
     base: String,
+    /// `base` without a password, for messages.
+    display: String,
     registration_url: ObjectStoreUrl,
     reader: Arc<dyn RangeReader>,
-    /// Each file's status, asked for once.
+    /// The lengths the scan already has for its files. A file listed here is read without
+    /// asking the file system for its status.
+    known_lengths: HashMap<Path, u64>,
+    /// The status of every other file, asked for once.
     statuses: Mutex<HashMap<Path, FileStatus>>,
+}
+
+/// The authority of `url` as the scan wrote it, user info included.
+pub(crate) fn jvm_authority(url: &Url) -> &str {
+    &url[url::Position::BeforeUsername..url::Position::AfterPort]
 }
 
 impl JvmObjectStore {
     /// A store for the files under the scheme and authority of `url`, read through `reader`.
+    /// `known_lengths` holds the length of each file the scan already knows.
     pub(crate) fn try_new(
         url: &Url,
         reader: Arc<dyn RangeReader>,
+        known_lengths: HashMap<Path, u64>,
     ) -> std::result::Result<Self, ExecutionError> {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
         let instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let authority = object_store_authority(url);
         // DataFusion keys stores by scheme and authority only, so the instance goes in the
         // scheme. `+comet-` marks the suffix that the encryption lookup strips to recover the
-        // physical URI.
+        // physical URI. The registration URL is logged, so it carries no password; the instance
+        // number alone keeps it unique.
         let registration_url = ObjectStoreUrl::parse(format!(
-            "{}+comet-{instance:016x}-jvm://{authority}",
-            url.scheme()
+            "{}+comet-{instance:016x}-jvm://{}",
+            url.scheme(),
+            authority_without_password(url)
         ))?;
         Ok(Self {
-            base: format!("{}://{authority}", url.scheme()),
+            base: format!("{}://{}", url.scheme(), jvm_authority(url)),
+            display: display_authority(url),
             registration_url,
             reader,
+            known_lengths,
             statuses: Mutex::new(HashMap::new()),
         })
     }
@@ -131,7 +148,12 @@ impl JvmObjectStore {
         Ok(status)
     }
 
-    async fn read(&self, location: &Path, range: Range<u64>) -> Result<Bytes> {
+    async fn read(
+        &self,
+        location: &Path,
+        file_length: Option<u64>,
+        range: Range<u64>,
+    ) -> Result<Bytes> {
         let length = usize::try_from(range.end - range.start).map_err(|e| Error::Generic {
             store: STORE,
             source: Box::new(e),
@@ -141,7 +163,7 @@ impl JvmObjectStore {
         // The read blocks on I/O inside the JVM, so it runs off the async workers.
         tokio::task::spawn_blocking(move || {
             let mut buffer = vec![0u8; length];
-            reader.read(&uri, range.start, &mut buffer)?;
+            reader.read(&uri, file_length, range.start, &mut buffer)?;
             Ok(Bytes::from(buffer))
         })
         .await?
@@ -166,14 +188,14 @@ fn read_error(error: datafusion::error::DataFusionError) -> Error {
 impl Debug for JvmObjectStore {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("JvmObjectStore")
-            .field("base", &self.base)
+            .field("base", &self.display)
             .finish_non_exhaustive()
     }
 }
 
 impl Display for JvmObjectStore {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "JvmObjectStore({})", self.base)
+        write!(f, "JvmObjectStore({})", self.display)
     }
 }
 
@@ -205,26 +227,37 @@ impl ObjectStore for JvmObjectStore {
         {
             return Self::not_implemented("get_opts with a precondition or version");
         }
-        let status = self.status(location).await?;
+        // A file whose length the scan supplied costs no status call: neither here nor when the
+        // JVM opens it. Its modification time is then unknown and reported as the epoch; the
+        // Parquet reader takes a file's metadata from the scan, not from this result.
+        let known_length = self.known_lengths.get(location).copied();
+        let (length, last_modified) = match known_length {
+            Some(length) => (length, DateTime::<Utc>::default()),
+            None => {
+                let status = self.status(location).await?;
+                let modified = DateTime::<Utc>::from_timestamp_millis(status.modification_time_ms)
+                    .unwrap_or_default();
+                (status.length, modified)
+            }
+        };
         let meta = ObjectMeta {
             location: location.clone(),
-            last_modified: DateTime::<Utc>::from_timestamp_millis(status.modification_time_ms)
-                .unwrap_or_default(),
-            size: status.length,
+            last_modified,
+            size: length,
             e_tag: None,
             version: None,
         };
         let range = match &options.range {
-            Some(range) => range.as_range(status.length).map_err(|e| Error::Generic {
+            Some(range) => range.as_range(length).map_err(|e| Error::Generic {
                 store: STORE,
                 source: Box::new(e),
             })?,
-            None => 0..status.length,
+            None => 0..length,
         };
         let bytes = if options.head || range.is_empty() {
             Bytes::new()
         } else {
-            self.read(location, range.clone()).await?
+            self.read(location, Some(length), range.clone()).await?
         };
         Ok(GetResult {
             payload: GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed()),
@@ -282,8 +315,18 @@ mod tests {
             })
         }
 
-        fn read(&self, path: &str, offset: u64, buffer: &mut [u8]) -> DataFusionResult<()> {
+        fn read(
+            &self,
+            path: &str,
+            file_length: Option<u64>,
+            offset: u64,
+            buffer: &mut [u8],
+        ) -> DataFusionResult<()> {
             self.read_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                file_length.is_some(),
+                "a read always knows the file's length"
+            );
             let file = &self.files[path];
             let start = offset as usize;
             buffer.copy_from_slice(&file[start..start + buffer.len()]);
@@ -302,6 +345,7 @@ mod tests {
         let store = JvmObjectStore::try_new(
             &Url::parse(url).unwrap(),
             Arc::clone(&reader) as Arc<dyn RangeReader>,
+            HashMap::new(),
         )
         .unwrap();
         (store, reader)
@@ -339,22 +383,76 @@ mod tests {
         assert!(reader.read_calls.load(Ordering::SeqCst) >= 3);
     }
 
+    /// Hadoop reads the whole authority, so the reader gets it as written, for every scheme.
+    /// Only the names this store is shown and registered under leave the password out.
     #[tokio::test]
-    async fn keeps_the_abfs_container_and_drops_the_password() {
-        let (store, _) = store(
-            "abfss://container:secret@account.dfs.core.windows.net/x",
+    async fn keeps_the_user_info_of_every_scheme() {
+        for (scan_url, file) in [
+            (
+                "abfss://container:secret@account.dfs.core.windows.net/x",
+                "abfss://container:secret@account.dfs.core.windows.net/t/f.parquet",
+            ),
+            (
+                "wasbs://container@account.blob.core.windows.net/x",
+                "wasbs://container@account.blob.core.windows.net/t/f.parquet",
+            ),
+        ] {
+            let (store, _) = store(scan_url, &[(file, b"abc")]);
+            let location = Path::from("t/f.parquet");
+            assert_eq!(
+                store.get_range(&location, 0..3).await.unwrap().as_ref(),
+                b"abc",
+                "{scan_url}"
+            );
+            assert!(!store.to_string().contains("secret"));
+            assert!(!store.registration_url().as_str().contains("secret"));
+        }
+
+        // Two containers of one account are two stores: a file of one is not found in the other.
+        let (other, _) = store(
+            "wasbs://other@account.blob.core.windows.net/x",
             &[(
-                "abfss://container@account.dfs.core.windows.net/t/f.parquet",
+                "wasbs://container@account.blob.core.windows.net/t/f.parquet",
                 b"abc",
             )],
         );
-        let location = Path::from("t/f.parquet");
-        assert_eq!(
-            store.get_range(&location, 0..3).await.unwrap().as_ref(),
-            b"abc"
+        let error = other
+            .get_range(&Path::from("t/f.parquet"), 0..3)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("wasbs://other@account.blob.core.windows.net/t/f.parquet"),
+            "{error}"
         );
-        assert!(!store.to_string().contains("secret"));
-        assert!(!store.registration_url().as_str().contains("secret"));
+    }
+
+    /// The scan lists its files with their lengths, so reading one asks for no status.
+    #[tokio::test]
+    async fn a_file_of_known_length_is_read_without_a_status_call() {
+        let file = "gs://bucket/t/f.parquet";
+        let reader = Arc::new(MemoryReader {
+            files: HashMap::from([(file.to_string(), b"0123456789".to_vec())]),
+            ..Default::default()
+        });
+        let location = Path::from("t/f.parquet");
+        let store = JvmObjectStore::try_new(
+            &Url::parse(file).unwrap(),
+            Arc::clone(&reader) as Arc<dyn RangeReader>,
+            HashMap::from([(location.clone(), 10)]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.get_range(&location, 2..5).await.unwrap().as_ref(),
+            b"234"
+        );
+        let suffix = GetOptions::new().with_range(Some(GetRange::Suffix(3)));
+        let tail = store.get_opts(&location, suffix).await.unwrap();
+        assert_eq!(tail.meta.size, 10);
+        assert_eq!(tail.bytes().await.unwrap().as_ref(), b"789");
+        assert_eq!(reader.status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -398,6 +496,7 @@ mod tests {
                     file.to_string(),
                     &options,
                     Some(&reader),
+                    &[],
                 )
                 .unwrap();
                 let store = runtime_env.object_store(&url).unwrap();
@@ -436,6 +535,7 @@ mod tests {
             "gs://bucket/t/f.parquet".to_string(),
             &options,
             None,
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -453,6 +553,7 @@ mod tests {
             "file:///tmp/f.parquet".to_string(),
             &options,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(url.as_str(), "file:///");

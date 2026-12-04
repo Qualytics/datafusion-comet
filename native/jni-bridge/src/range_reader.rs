@@ -42,8 +42,15 @@ pub trait RangeReader: Send + Sync {
     fn status(&self, path: &str) -> Result<FileStatus>;
 
     /// Fills `buffer` with the bytes of the file at `path` that start at `offset`. Fails when the
-    /// file ends before `buffer` is full.
-    fn read(&self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<()>;
+    /// file ends before `buffer` is full. `file_length` is the length of the file when the caller
+    /// already knows it, which lets the reader open the file without asking for its status.
+    fn read(
+        &self,
+        path: &str,
+        file_length: Option<u64>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<()>;
 }
 
 impl Debug for dyn RangeReader {
@@ -86,7 +93,7 @@ impl JavaRangeReader {
             .get_method_id(
                 &class,
                 jni::jni_str!("read"),
-                jni::jni_sig!("(Ljava/lang/String;JLjava/nio/ByteBuffer;)V"),
+                jni::jni_sig!("(Ljava/lang/String;JJLjava/nio/ByteBuffer;)V"),
             )
             .map_err(CometError::from)?;
         Ok(Self {
@@ -138,7 +145,17 @@ impl RangeReader for JavaRangeReader {
         })
     }
 
-    fn read(&self, path: &str, offset: u64, buffer: &mut [u8]) -> Result<()> {
+    fn read(
+        &self,
+        path: &str,
+        file_length: Option<u64>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<()> {
+        // The JVM side takes a negative length as unknown.
+        let file_length = file_length
+            .and_then(|length| i64::try_from(length).ok())
+            .unwrap_or(-1);
         let mut offset = i64::try_from(offset).map_err(|_| {
             DataFusionError::Execution(format!("Read offset {offset} exceeds the JVM's range"))
         })?;
@@ -158,6 +175,7 @@ impl RangeReader for JavaRangeReader {
                         ReturnType::Primitive(Primitive::Void),
                         &[
                             JValue::Object(&path).as_jni(),
+                            JValue::Long(file_length).as_jni(),
                             JValue::Long(offset).as_jni(),
                             JValue::Object(&target).as_jni(),
                         ],

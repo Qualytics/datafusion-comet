@@ -95,9 +95,11 @@ use iceberg::expr::Bind;
 
 use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
+use crate::parquet::objectstore::jvm::jvm_authority;
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
+use crate::parquet::objectstore::url_redaction::display_authority;
 use crate::parquet::parquet_support::{
-    jvm_scan_url, object_store_authority, object_store_url_key, prepare_object_store_with_configs,
+    jvm_scan_url, object_store_url_key, prepare_object_store_with_configs,
     prepare_scan_object_store, ObjectStoreBackend,
 };
 use datafusion::common::ScalarValue;
@@ -396,7 +398,7 @@ impl PhysicalPlanner {
         &self,
         file: &str,
         options: &HashMap<String, String>,
-        jvm_scan: Option<u32>,
+        jvm_scan: Option<(u32, &[(&str, u64)])>,
     ) -> Result<(ObjectStoreUrl, ObjectStoreBackend), ExecutionError> {
         if self.plans_without_data() {
             return Ok((
@@ -406,11 +408,12 @@ impl PhysicalPlanner {
         }
         let runtime_env = self.session_ctx.runtime_env();
         let (url, _, backend) = match jvm_scan {
-            Some(plan_id) => prepare_scan_object_store(
+            Some((plan_id, file_lengths)) => prepare_scan_object_store(
                 runtime_env,
                 file.to_string(),
                 options,
                 self.range_readers.get(&plan_id),
+                file_lengths,
             )?,
             None => prepare_object_store_with_configs(runtime_env, file.to_string(), options)?,
         };
@@ -715,8 +718,17 @@ impl PhysicalPlanner {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let (object_store_url, object_store_backend) =
-            self.scan_store(one_file, &object_store_options, jvm_scan)?;
+        // The scan lists each file with its length, which saves a JVM-read file a status call.
+        let file_lengths: Vec<(&str, u64)> = partition_files
+            .partitioned_file
+            .iter()
+            .filter_map(|file| Some((file.file_path.as_str(), u64::try_from(file.file_size).ok()?)))
+            .collect();
+        let (object_store_url, object_store_backend) = self.scan_store(
+            one_file,
+            &object_store_options,
+            jvm_scan.map(|plan_id| (plan_id, file_lengths.as_slice())),
+        )?;
         let files =
             self.get_partitioned_files(partition_files, &object_store_options, jvm_scan.is_some())?;
         Ok((object_store_url, object_store_backend, files))
@@ -768,6 +780,9 @@ impl PhysicalPlanner {
         // Create an empty input schema for partition values because they are all literals.
         let empty_schema = Arc::new(Schema::empty());
         let mut partition_store: Option<(String, bool, bool)> = None;
+        // The authority of the partition's JVM-read files as written, password included, which
+        // the store key leaves out because it is shown in messages.
+        let mut partition_jvm_authority: Option<String> = None;
         partition.partitioned_file.iter().try_for_each(|file| {
             assert!(file.start + file.length <= file.file_size);
 
@@ -790,7 +805,21 @@ impl PhysicalPlanner {
             let is_jvm = jvm_url.is_some();
             let (url, store) = match jvm_url {
                 Some(url) => {
-                    let key = format!("{}://{}", url.scheme(), object_store_authority(&url));
+                    // Hadoop reads the whole authority, so files that differ in user info (the
+                    // container of `wasbs://container@account/`) are in different stores.
+                    let authority = jvm_authority(&url);
+                    match &partition_jvm_authority {
+                        None => partition_jvm_authority = Some(authority.to_string()),
+                        Some(first) if first != authority => {
+                            return Err(GeneralError(format!(
+                                "A native scan partition holds files of {} (JVM) with \
+                                 different user info; each partition is read through one store",
+                                display_authority(&url)
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                    let key = display_authority(&url);
                     (url, (key, false))
                 }
                 None => {

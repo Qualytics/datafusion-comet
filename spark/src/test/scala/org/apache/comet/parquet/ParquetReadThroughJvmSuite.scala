@@ -155,6 +155,59 @@ class ParquetReadThroughJvmSuite extends CometTestBase with AdaptiveSparkPlanHel
     }
   }
 
+  test("a file is opened with the length the scan has, without a status request") {
+    val dir = localDir("no-status")
+    spark.range(0, 1000).toDF("id").repartition(3).write.parquet(dir)
+    withSQLConf(CometConf.COMET_JVM_SCHEMES_KEY -> ReadTrackingFileSystem.SCHEME) {
+      val df = spark.read.parquet(ReadTrackingFileSystem.PREFIX + dir)
+      assert(nativeScans(df).size == 1)
+      val statusCalls = JvmRangeReader.totalStatusCalls()
+      val (calls, _, files) = servedByJvm { assert(df.collect().length == 1000) }
+      assert(calls > 0 && files >= 3)
+      assert(JvmRangeReader.totalStatusCalls() == statusCalls)
+    }
+  }
+
+  test("a task keeps a bounded number of files open") {
+    val dir = localDir("many-files")
+    spark.range(0, 2400).toDF("id").repartition(12).write.parquet(dir)
+    withSQLConf(
+      CometConf.COMET_JVM_SCHEMES_KEY -> ReadTrackingFileSystem.SCHEME,
+      JvmRangeReader.MAX_OPEN_FILES_KEY -> "3",
+      // Pack the files into one task.
+      "spark.sql.files.openCostInBytes" -> "0",
+      "spark.sql.files.minPartitionNum" -> "1") {
+      val df = spark.read.parquet(ReadTrackingFileSystem.PREFIX + dir)
+      val scan = nativeScans(df).head
+      // The files are small enough to be packed into fewer tasks than there are files.
+      val mostFilesInATask = scan.perPartitionFilePaths.map(_.size).max
+      assert(scan.perPartitionFilePaths.length == 1 && mostFilesInATask == 12)
+      ReadTrackingFileSystem.reset()
+      checkSparkAnswer(df)
+      assert(ReadTrackingFileSystem.opens.size() >= 12)
+      // The one task of the native run holds at most 3 streams, and Spark's own run, which
+      // checkSparkAnswer makes first, holds one at a time.
+      val mostOpen = ReadTrackingFileSystem.maxOpenStreams.get()
+      assert(mostOpen > 0 && mostOpen <= 3, s"$mostOpen streams were open at once")
+      assert(ReadTrackingFileSystem.openStreams.get() == 0)
+    }
+  }
+
+  test("a scan reads through the JVM as it was planned, whatever the session says later") {
+    val dir = localDir("planned")
+    spark.range(0, 500).toDF("id").write.parquet(dir)
+    val df = withSQLConf(CometConf.COMET_JVM_SCHEMES_KEY -> ReadTrackingFileSystem.SCHEME) {
+      val planned = spark.read.parquet(ReadTrackingFileSystem.PREFIX + dir)
+      assert(nativeScans(planned).size == 1)
+      planned
+    }
+    // The list is unset again. The plan still routes the files through the JVM, so each task
+    // must still get a reader.
+    assert(spark.conf.getOption(CometConf.COMET_JVM_SCHEMES_KEY).isEmpty)
+    val (calls, _, _) = servedByJvm { assert(df.collect().map(_.getLong(0)).sum == 124750L) }
+    assert(calls > 0)
+  }
+
   test("without the scheme list, a scheme no native store knows falls back to Spark") {
     val dir = localDir("tracking-fallback")
     spark.range(0, 10).toDF("id").write.parquet(dir)

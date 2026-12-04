@@ -591,6 +591,22 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
       NativeConfig.ObjectStoreKey("file://", isLibhdfs = false)
   }
 
+  test("objectStoreKey - a scheme read through the JVM keeps its user info") {
+    def key(path: String, jvm: Set[String]): NativeConfig.ObjectStoreKey =
+      NativeConfig.objectStoreKey(new URI(path), Set.empty, Set("hdfs"), jvm)
+    val account = "account.blob.core.windows.net"
+    // Two containers of one account are two stores for Hadoop, and so for the scan.
+    val a = key(s"wasbs://a@$account/t/f.parquet", Set("wasbs"))
+    val b = key(s"wasbs://b@$account/t/f.parquet", Set("wasbs"))
+    a shouldBe NativeConfig.ObjectStoreKey(s"wasbs://a@$account", isLibhdfs = false, isJvm = true)
+    a should not be b
+    // The key is shown in messages, so it carries no password.
+    key(s"wasbs://a:secret@$account/t/f.parquet", Set("wasbs")) shouldBe a
+    // A native read of the same scheme drops the user info, as native does.
+    key("gs://user@bucket/f.parquet", Set.empty).key shouldBe "gs://bucket"
+    key("gs://user@bucket/f.parquet", Set("gs")).key shouldBe "gs://user@bucket"
+  }
+
   test("resolveLibhdfsSchemes - hdfs when unset or blank, otherwise the configured list") {
     val conf = new Configuration(false)
     NativeConfig.resolveLibhdfsSchemes(conf) shouldBe Set("hdfs")

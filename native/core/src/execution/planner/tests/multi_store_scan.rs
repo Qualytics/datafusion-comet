@@ -84,10 +84,16 @@ fn jvm_read_files_keep_their_url_as_written() {
         .unwrap();
     assert_eq!(files[0].object_meta.location.as_ref(), "t/a b/f1.parquet");
 
-    // Listed and unlisted schemes do not share a partition, and neither do two authorities.
+    // Listed and unlisted schemes do not share a partition, and neither do two authorities,
+    // which for a JVM read includes the user info of any scheme.
     for paths in [
         ["gs://bucket/t/f1.parquet", "s3://bucket/t/f2.parquet"],
         ["gs://bucket-a/t/f1.parquet", "gs://bucket-b/t/f2.parquet"],
+        ["gs://a@account/t/f1.parquet", "gs://b@account/t/f2.parquet"],
+        [
+            "gs://a:x@account/t/f1.parquet",
+            "gs://a:y@account/t/f2.parquet",
+        ],
     ] {
         let error = planner
             .get_partitioned_files(&partition(&paths), &options, true)

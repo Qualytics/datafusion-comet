@@ -1585,6 +1585,18 @@ object CometConf extends ShimCometConf {
       .stringConf
       .createOptional
 
+  // Declared for the generated config reference only: `JvmRangeReader` reads the Hadoop key.
+  val COMET_JVM_MAX_OPEN_FILES: ConfigEntry[Int] =
+    conf("spark.hadoop.fs.comet.jvm.max.open.files")
+      .category(CATEGORY_SCAN)
+      .doc(
+        "The most files one task keeps open per scan when it reads a scheme listed in " +
+          s"`$COMET_JVM_SCHEMES_KEY`. An open file holds a connection of its file system's " +
+          "pool. When a scan opens one more file than this, the file that has been idle " +
+          "longest is closed, and opened again if the scan returns to it.")
+      .intConf
+      .createWithDefault(8)
+
   // Declared so the value appears in the generated config reference and can be set at startup
   // via `spark.hadoop.*`, but never read through this entry: the scan gates read the Hadoop key
   // above through `NativeConfig.resolveScanLibhdfsSchemes`, so `core-site.xml` is honored too.

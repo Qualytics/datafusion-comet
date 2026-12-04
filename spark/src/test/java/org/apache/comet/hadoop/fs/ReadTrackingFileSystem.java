@@ -64,10 +64,14 @@ public class ReadTrackingFileSystem extends RawLocalFileSystem {
   /** The streams opened and not yet closed. */
   public static final AtomicInteger openStreams = new AtomicInteger();
 
+  /** The most streams that were open at once since the last reset. */
+  public static final AtomicInteger maxOpenStreams = new AtomicInteger();
+
   public static void reset() {
     opens.clear();
     reads.clear();
     openStreams.set(0);
+    maxOpenStreams.set(0);
   }
 
   public ReadTrackingFileSystem() {
@@ -94,7 +98,7 @@ public class ReadTrackingFileSystem extends RawLocalFileSystem {
   public FSDataInputStream open(Path f, int bufferSize) throws IOException {
     String path = f.toUri().getPath();
     opens.add(new Access(path, currentUser()));
-    openStreams.incrementAndGet();
+    maxOpenStreams.accumulateAndGet(openStreams.incrementAndGet(), Math::max);
     return new FSDataInputStream(super.open(f, bufferSize)) {
       private boolean closed;
 

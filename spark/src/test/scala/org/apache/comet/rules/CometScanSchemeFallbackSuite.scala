@@ -263,6 +263,20 @@ class CometScanSchemeFallbackSuite extends CometTestBase with CometIcebergTestBa
       "a directory name containing a newline (%0A) must be rejected so the scan falls back")
   }
 
+  test("parquet gate: a root read through the JVM is probed for a path native cannot parse") {
+    // No native store serves the scheme, but native still parses the path into a key.
+    def reason(root: String): Option[String] =
+      CometScanRule.rootPathFallbackReason(
+        "Native Parquet scan",
+        Seq(new URI(root)),
+        Set.empty,
+        new org.apache.hadoop.conf.Configuration(false),
+        isBucketedScan = false,
+        jvmSchemes = Set("fake"))
+    assert(reason("fake://host/tmp/dir/data").isEmpty)
+    assert(reason("fake://host/tmp/dir%0A/data").exists(_.contains("rejects it")))
+  }
+
   test("iceberg gate: hostless alias promotes bucket from path; other hostless schemes decline") {
     // iceberg-rust opens files by their raw location. Host-bearing locations always work. Hostless
     // ones work ONLY for opt-in S3-compliant aliases, which the native reader opens by promoting

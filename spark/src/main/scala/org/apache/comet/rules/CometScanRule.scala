@@ -247,7 +247,8 @@ case class CometScanRule(session: SparkSession)
       r.location.rootPaths.map(_.toUri),
       sessionLibhdfsSchemes(r.sparkSession),
       hadoopConf,
-      scanExec.bucketedScan)
+      scanExec.bucketedScan,
+      jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf))
     if (rootPathReason.nonEmpty) {
       withFallbackReason(scanExec, rootPathReason.get)
       return None
@@ -1525,19 +1526,25 @@ object CometScanRule extends Logging {
       uri: URI,
       scheme: Option[String],
       isLibhdfs: Boolean,
-      isAlias: Boolean)
+      isAlias: Boolean,
+      isJvm: Boolean = false)
 
+  // The JVM route is decided first, as native decides it, so a scheme read through the JVM is
+  // neither a libhdfs scheme nor an alias, whatever those lists hold.
   private[rules] def classifyRootPaths(
       uris: Seq[URI],
       libhdfsSchemes: Set[String],
-      s3CompliantSchemes: Set[String]): Seq[RootPathInfo] =
+      s3CompliantSchemes: Set[String],
+      jvmSchemes: Set[String] = Set.empty): Seq[RootPathInfo] =
     uris.map { uri =>
       val scheme = NativeConfig.lowerScheme(uri)
+      val isJvm = scheme.exists(jvmSchemes.contains)
       RootPathInfo(
         uri,
         scheme,
-        isLibhdfs = scheme.exists(libhdfsSchemes.contains),
-        isAlias = scheme.exists(s3CompliantSchemes.contains))
+        isLibhdfs = !isJvm && scheme.exists(libhdfsSchemes.contains),
+        isAlias = !isJvm && scheme.exists(s3CompliantSchemes.contains),
+        isJvm = isJvm)
     }
 
   /**
@@ -1574,13 +1581,19 @@ object CometScanRule extends Logging {
    * add to that list is declined; see NativeConfig.resolveScanLibhdfsSchemes.
    * `sessionLibhdfsSchemes` is the session's libhdfs list, and `hadoopConf` is the session's conf
    * with the scan's reader options.
+   *
+   * AND schemes in `jvmSchemes`, which the native Parquet scan reads through Hadoop's FileSystem
+   * API (`fs.comet.jvm.schemes`). They are admitted before every native check here: no native
+   * store opens them, so neither the scheme nor the path is probed, and a reader option may list
+   * one. Scans that cannot read through the JVM pass none.
    */
   private[rules] def rootPathFallbackReason(
       scanName: String,
       rootUris: Seq[URI],
       sessionLibhdfsSchemes: Set[String],
       hadoopConf: Configuration,
-      isBucketedScan: Boolean): Option[String] = {
+      isBucketedScan: Boolean,
+      jvmSchemes: Set[String] = Set.empty): Option[String] = {
     val libhdfs = NativeConfig.resolveScanLibhdfsSchemes(sessionLibhdfsSchemes, hadoopConf)
     val libhdfsSchemes = libhdfs.libhdfs
     // Opt-in S3-compliant alias schemes (e.g. `blob`) from `fs.comet.s3Compliant.schemes`. Read
@@ -1590,9 +1603,13 @@ object CometScanRule extends Logging {
     val s3CompliantSchemes = NativeConfig.resolveS3CompliantSchemes(hadoopConf)
 
     // Classify each root path once; see RootPathInfo.
-    val roots = classifyRootPaths(rootUris, libhdfsSchemes, s3CompliantSchemes)
+    val roots = classifyRootPaths(rootUris, libhdfsSchemes, s3CompliantSchemes, jvmSchemes)
 
-    val scanOnlyLibhdfsSchemes = roots.flatMap(_.scheme).filter(libhdfs.scanOnly.contains).toSet
+    val scanOnlyLibhdfsSchemes = roots
+      .filterNot(_.isJvm)
+      .flatMap(_.scheme)
+      .filter(libhdfs.scanOnly.contains)
+      .toSet
     if (scanOnlyLibhdfsSchemes.nonEmpty) {
       return Some(
         s"$scanName does not support filesystem scheme(s) " +
@@ -1601,7 +1618,8 @@ object CometScanRule extends Logging {
     }
     val unsupportedFsSchemes = roots.iterator.flatMap { root =>
       root.scheme.filter(_ =>
-        !root.isLibhdfs && !isNativelyReadableScheme(root.uri, s3CompliantSchemes))
+        !root.isJvm && !root.isLibhdfs &&
+          !isNativelyReadableScheme(root.uri, s3CompliantSchemes))
     }.toSet
     if (unsupportedFsSchemes.nonEmpty) {
       return Some(s"Unsupported filesystem schemes: ${unsupportedFsSchemes.mkString(", ")}")
@@ -1613,7 +1631,8 @@ object CometScanRule extends Logging {
       roots.map(_.uri),
       s3CompliantSchemes,
       NativeConfig.resolveLibhdfsSchemes(hadoopConf),
-      isBucketedScan)
+      isBucketedScan,
+      jvmSchemes)
     if (multiStoreReason.nonEmpty) {
       return multiStoreReason
     }
@@ -1622,10 +1641,13 @@ object CometScanRule extends Logging {
     // Only object_store-native schemes are probed: aliases (normalized to s3:// natively) and
     // libhdfs schemes route elsewhere. Root paths only -- a rejected character deeper in the tree
     // still fails at execution.
+    // A root read through the JVM has no native store to ask, but native still parses its path
+    // into a key, so the path is probed under a scheme every build knows.
     roots
       .find(root =>
         root.scheme.isDefined && !root.isLibhdfs && !root.isAlias &&
-          !objectStoreAcceptsPath(root.uri))
+          !objectStoreAcceptsPath(
+            if (root.isJvm) new URI("file", "", root.uri.getPath, null) else root.uri))
       .map(root =>
         s"$scanName cannot open path '${root.uri}': object_store " +
           "rejects it (e.g. an unsupported character in the path)")

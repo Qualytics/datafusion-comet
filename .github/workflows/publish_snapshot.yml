@@ -30,7 +30,7 @@
 # pom changes are needed.
 #
 # A `dry_run` dispatch builds everything, verifies the jars and uploads them as
-# workflow artifacts without touching Nexus. It also works on forks.
+# workflow artifacts without touching Nexus. The Qualytics fork builds the Spark 4.3 variant.
 
 name: Publish Snapshot
 
@@ -217,8 +217,8 @@ jobs:
           EOF
       - name: Build and ${{ inputs.dry_run && 'install' || 'deploy' }}
         env:
-          NEXUS_USER: ${{ secrets.NEXUS_USER }}
-          NEXUS_PW: ${{ secrets.NEXUS_PW }}
+          NEXUS_USER: ${{ !inputs.dry_run && secrets.NEXUS_USER || '' }}
+          NEXUS_PW: ${{ !inputs.dry_run && secrets.NEXUS_PW || '' }}
           GOAL: ${{ inputs.dry_run && 'install' || 'deploy' }}
         run: |
           set -euo pipefail
@@ -251,6 +251,9 @@ jobs:
             "-Pspark-4.1"
             "-Pspark-4.2"
           )
+          if [[ "${GITHUB_REPOSITORY,,}" == "qualytics/datafusion-comet" ]]; then
+            variants=("-Pspark-4.3")
+          fi
           # The native libraries live in spark/target/classes, so re-copy them
           # after each clean; the release script
           # (dev/release/build-release-comet.sh) places them the same way.
@@ -275,6 +278,12 @@ jobs:
             fi
             check_native_libs "${built[0]}"
             cp "${built[0]}" jars/
+            if [[ "$profiles" == "-Pspark-4.3" ]]; then
+              jar_name=$(basename "${built[0]}")
+              [[ "$jar_name" == "comet-spark-spark4.3_2.13-${version}.jar" ]]
+              unzip -p "jars/$jar_name" comet-git-info.properties | grep -Fx "git.commit.id.full=$GITHUB_SHA"
+              (cd jars && sha256sum "$jar_name" > "$jar_name.sha256")
+            fi
             # The jar passed the check, so publish it. This build reuses the
             # target directory the check ran against, and the parent pom pins
             # project.build.outputTimestamp, so it re-creates the same jar.
@@ -293,6 +302,6 @@ jobs:
         uses: ./.github/actions/upload-artifact-retry
         with:
           name: comet-snapshot-jars
-          path: jars/*.jar
+          path: jars/
           if-no-files-found: error
           retention-days: 7

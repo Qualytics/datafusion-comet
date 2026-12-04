@@ -42,8 +42,8 @@ use crate::{
         shuffle::spark_unsafe::row::{process_sorted_partitions, process_sorted_row_partition},
     },
     jvm_bridge::{
-        JVMClasses, JavaOutputStreamSink, JavaShufflePartitionPusher, OutputStreamSink,
-        ShufflePartitionPusher,
+        JVMClasses, JavaOutputStreamSink, JavaRangeReader, JavaShufflePartitionPusher,
+        OutputStreamSink, RangeReader, ShufflePartitionPusher,
     },
 };
 use std::collections::HashSet;
@@ -601,6 +601,10 @@ pub(crate) struct ExecutionContext {
     /// planning starts when the JVM created that file through Hadoop's FileSystem API. Like the
     /// shuffle callback, it owns a JNI global reference and can run on any native thread.
     pub output_stream: Option<Arc<dyn OutputStreamSink>>,
+    /// The JVM range readers of this plan's Parquet scans, by the scan operator's plan id,
+    /// registered before native planning starts for the scans that read a scheme listed in
+    /// `fs.comet.jvm.schemes`. Each owns a JNI global reference and can run on any native thread.
+    pub range_readers: HashMap<u32, Arc<dyn RangeReader>>,
     /// Removes this context's tracing memory-pool entry on every exit path.
     memory_pool_registration: Option<ThreadMemoryPoolRegistration>,
 }
@@ -736,6 +740,7 @@ impl ExecutionContext {
             .with_class_loader(self.class_loader.clone())
             .with_shuffle_partition_pusher(self.shuffle_partition_pusher.clone())
             .with_output_stream(self.output_stream.clone())
+            .with_range_readers(Arc::new(self.range_readers.clone()))
     }
 }
 
@@ -929,6 +934,7 @@ pub(crate) fn create_execution_context(
         class_loader: jvm.class_loader,
         shuffle_partition_pusher: None,
         output_stream: None,
+        range_readers: HashMap::new(),
         memory_pool_registration,
     }))
 }
@@ -1031,6 +1037,60 @@ pub extern "system" fn Java_org_apache_comet_Native_setOutputStream(
             },
         )
     })
+}
+
+/// Binds the JVM range reader of one of the plan's Parquet scans, named by the scan operator's
+/// plan id, before native execution is initialized.
+///
+/// Separate from `createPlan` for the same reason as `setShufflePartitionPusher`: only scans of
+/// a scheme listed in `fs.comet.jvm.schemes` need it, so every other caller keeps the existing
+/// ABI.
+#[no_mangle]
+pub extern "system" fn Java_org_apache_comet_Native_setRangeReader(
+    e: EnvUnowned,
+    _class: JClass,
+    exec_context: jlong,
+    scan_plan_id: jint,
+    reader: JObject,
+) {
+    try_unwrap_or_throw(&e, |env| {
+        if exec_context == 0 {
+            return Err(CometError::NullPointer(
+                "A native scan's range reader requires a valid native execution plan".to_string(),
+            ));
+        }
+
+        let exec_context = get_execution_context(exec_context)?;
+        register_range_reader(
+            exec_context.root_op.is_some(),
+            &mut exec_context.range_readers,
+            scan_plan_id as u32,
+            || {
+                let reader: Arc<dyn RangeReader> =
+                    Arc::new(JavaRangeReader::try_new(env, &reader)?);
+                Ok(reader)
+            },
+        )
+    })
+}
+
+/// Registers the range reader of the scan `scan_plan_id` in `readers`, built by `make` only once
+/// the plan is known to accept it: before execution has `started`, and once per scan.
+fn register_range_reader(
+    started: bool,
+    readers: &mut HashMap<u32, Arc<dyn RangeReader>>,
+    scan_plan_id: u32,
+    make: impl FnOnce() -> CometResult<Arc<dyn RangeReader>>,
+) -> CometResult<()> {
+    let mut slot = None;
+    if readers.contains_key(&scan_plan_id) {
+        return Err(CometError::Internal(format!(
+            "A range reader has already been registered for scan {scan_plan_id} of this task"
+        )));
+    }
+    register_before_execution(started, &mut slot, "A native scan's range reader", make)?;
+    readers.extend(slot.map(|reader| (scan_plan_id, reader)));
+    Ok(())
 }
 
 /// Skipping is opt-in (`spark.comet.exec.aggregate.skipPartial.enabled`): once DataFusion's probe

@@ -59,7 +59,9 @@ use crate::execution::{
     serde::{to_arrow_datatype, to_arrow_field},
     shuffle::SchemaAlignExec,
 };
-use crate::jvm_bridge::{jni_call, JVMClasses, OutputStreamSink, ShufflePartitionPusher};
+use crate::jvm_bridge::{
+    jni_call, JVMClasses, OutputStreamSink, RangeReader, ShufflePartitionPusher,
+};
 use arrow::compute::CastOptions;
 use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, Schema, TimeUnit, DECIMAL128_MAX_PRECISION,
@@ -95,7 +97,8 @@ use crate::execution::operators::ExecutionError::GeneralError;
 use crate::execution::spark_plan::SparkPlan;
 use crate::parquet::objectstore::s3_blob_fs_support::normalize_object_store_url;
 use crate::parquet::parquet_support::{
-    object_store_url_key, prepare_object_store_with_configs, ObjectStoreBackend,
+    jvm_scan_url, object_store_authority, object_store_url_key, prepare_object_store_with_configs,
+    prepare_scan_object_store, ObjectStoreBackend,
 };
 use datafusion::common::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
@@ -211,6 +214,10 @@ pub struct PhysicalPlanner {
     /// file, registered on the driving Spark task thread before native planning. Only a writer
     /// planned to write through the JVM may use it.
     output_stream: Option<Arc<dyn OutputStreamSink>>,
+    /// The JVM range readers of the plan's Parquet scans, by the scan operator's plan id,
+    /// registered on the driving Spark task thread before native planning. A scan reads the
+    /// schemes listed in `fs.comet.jvm.schemes` through its reader.
+    range_readers: Arc<HashMap<u32, Arc<dyn RangeReader>>>,
     /// How comparisons treat floating-point operands. `Raw` only while planning a scan's data
     /// filters; see [`Self::create_data_filter`].
     float_operands: FloatOperands,
@@ -249,6 +256,7 @@ impl PhysicalPlanner {
             class_loader: None,
             shuffle_partition_pusher: None,
             output_stream: None,
+            range_readers: Arc::default(),
             float_operands: FloatOperands::Normalize,
             strict_timestamp_labels: false,
             native_inputs: None,
@@ -380,10 +388,15 @@ impl PhysicalPlanner {
     /// Registers the object store a scan reads `file` through, configured by `options`, and
     /// returns its URL and backend. When planning without data, the scan gets the local file
     /// system instead, which is always registered, and no store is built.
+    ///
+    /// `jvm_scan` is the plan id of a scan that reads the schemes listed in
+    /// `fs.comet.jvm.schemes` through its JVM range reader. Every other scan passes `None` and
+    /// keeps its routing whatever that list holds.
     fn scan_store(
         &self,
         file: &str,
         options: &HashMap<String, String>,
+        jvm_scan: Option<u32>,
     ) -> Result<(ObjectStoreUrl, ObjectStoreBackend), ExecutionError> {
         if self.plans_without_data() {
             return Ok((
@@ -391,11 +404,16 @@ impl PhysicalPlanner {
                 ObjectStoreBackend::Local,
             ));
         }
-        let (url, _, backend) = prepare_object_store_with_configs(
-            self.session_ctx.runtime_env(),
-            file.to_string(),
-            options,
-        )?;
+        let runtime_env = self.session_ctx.runtime_env();
+        let (url, _, backend) = match jvm_scan {
+            Some(plan_id) => prepare_scan_object_store(
+                runtime_env,
+                file.to_string(),
+                options,
+                self.range_readers.get(&plan_id),
+            )?,
+            None => prepare_object_store_with_configs(runtime_env, file.to_string(), options)?,
+        };
         Ok((url, backend))
     }
 
@@ -418,10 +436,13 @@ impl PhysicalPlanner {
                 ))
             })?;
         let object_store_url = match partition.partitioned_file.first() {
-            Some(file) => self.scan_store(&file.file_path, object_store_options)?.0,
+            Some(file) => {
+                self.scan_store(&file.file_path, object_store_options, None)?
+                    .0
+            }
             None => ObjectStoreUrl::local_filesystem(),
         };
-        let files = self.get_partitioned_files(partition, object_store_options)?;
+        let files = self.get_partitioned_files(partition, object_store_options, false)?;
         Ok((object_store_url, vec![files]))
     }
 
@@ -525,6 +546,15 @@ impl PhysicalPlanner {
     /// Only a writer planned to write through the JVM takes it, and such a writer requires it.
     pub fn with_output_stream(mut self, output_stream: Option<Arc<dyn OutputStreamSink>>) -> Self {
         self.output_stream = output_stream;
+        self
+    }
+
+    /// Attach the JVM range readers of the plan's Parquet scans, by scan plan id.
+    pub fn with_range_readers(
+        mut self,
+        range_readers: Arc<HashMap<u32, Arc<dyn RangeReader>>>,
+    ) -> Self {
+        self.range_readers = range_readers;
         self
     }
 
@@ -660,11 +690,13 @@ impl PhysicalPlanner {
 
     /// Register the scan's object store and convert its proto file list into DataFusion
     /// [`PartitionedFile`]. Shared by the NativeScan and DeltaScan arms; empty partitions
-    /// yield an empty file list (handled by `build_parquet_scan_plan`).
+    /// yield an empty file list (handled by `build_parquet_scan_plan`). `jvm_scan` is as in
+    /// [`Self::scan_store`].
     fn prepare_scan_store_and_files(
         &self,
         common: &spark_operator::NativeScanCommon,
         partition_files: &SparkFilePartition,
+        jvm_scan: Option<u32>,
     ) -> Result<(ObjectStoreUrl, ObjectStoreBackend, Vec<PartitionedFile>), ExecutionError> {
         let one_file = match partition_files.partitioned_file.first() {
             Some(f) => f.file_path.as_str(),
@@ -684,8 +716,9 @@ impl PhysicalPlanner {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let (object_store_url, object_store_backend) =
-            self.scan_store(one_file, &object_store_options)?;
-        let files = self.get_partitioned_files(partition_files, &object_store_options)?;
+            self.scan_store(one_file, &object_store_options, jvm_scan)?;
+        let files =
+            self.get_partitioned_files(partition_files, &object_store_options, jvm_scan.is_some())?;
         Ok((object_store_url, object_store_backend, files))
     }
 
@@ -722,16 +755,19 @@ impl PhysicalPlanner {
     }
 
     /// get DataFusion PartitionedFiles from a Spark FilePartition. The scan reads a partition
-    /// through a single object store, so every file must resolve to the same one.
+    /// through a single object store, so every file must resolve to the same one. With
+    /// `jvm_reads`, a file whose scheme is listed in `fs.comet.jvm.schemes` keeps its URL as
+    /// written, which is what the JVM reader opens.
     fn get_partitioned_files(
         &self,
         partition: &SparkFilePartition,
         object_store_options: &HashMap<String, String>,
+        jvm_reads: bool,
     ) -> Result<Vec<PartitionedFile>, ExecutionError> {
         let mut files = Vec::with_capacity(partition.partitioned_file.len());
         // Create an empty input schema for partition values because they are all literals.
         let empty_schema = Arc::new(Schema::empty());
-        let mut partition_store: Option<(String, bool)> = None;
+        let mut partition_store: Option<(String, bool, bool)> = None;
         partition.partitioned_file.iter().try_for_each(|file| {
             assert!(file.start + file.length <= file.file_size);
 
@@ -746,14 +782,34 @@ impl PhysicalPlanner {
             // object-store key we hand DataFusion is stripped of the bucket prefix. Skipping this
             // would leave `bucket/key` as the object key, and path-style S3 GETs would double the
             // bucket (`<endpoint>/bucket/bucket/key`).
-            let normalized = normalize_object_store_url(&file.file_path, object_store_options)?;
-            let store = object_store_url_key(&normalized);
+            let jvm_url = if jvm_reads {
+                jvm_scan_url(&file.file_path, object_store_options)?
+            } else {
+                None
+            };
+            let is_jvm = jvm_url.is_some();
+            let (url, store) = match jvm_url {
+                Some(url) => {
+                    let key = format!("{}://{}", url.scheme(), object_store_authority(&url));
+                    (url, (key, false))
+                }
+                None => {
+                    let normalized =
+                        normalize_object_store_url(&file.file_path, object_store_options)?;
+                    let store = object_store_url_key(&normalized);
+                    (normalized.url, store)
+                }
+            };
+            // A JVM store and a native one never share a partition, whatever their keys.
+            let store = (store.0, store.1, is_jvm);
             match &partition_store {
                 None => partition_store = Some(store),
                 Some(first) if *first != store => {
-                    let describe = |(key, is_hdfs): &(String, bool)| {
+                    let describe = |(key, is_hdfs, is_jvm): &(String, bool, bool)| {
                         if *is_hdfs {
                             format!("{key} (libhdfs)")
+                        } else if *is_jvm {
+                            format!("{key} (JVM)")
                         } else {
                             key.clone()
                         }
@@ -767,7 +823,6 @@ impl PhysicalPlanner {
                 }
                 Some(_) => {}
             }
-            let url = normalized.url;
             let path = Path::from_url_path(url.path()).map_err(|e| GeneralError(e.to_string()))?;
             partitioned_file.object_meta.location = path;
             partitioned_file
@@ -1957,7 +2012,11 @@ impl PhysicalPlanner {
                     .ok_or_else(|| GeneralError("NativeScan missing file_partition".into()))?;
 
                 let (object_store_url, object_store_backend, files) =
-                    self.prepare_scan_store_and_files(common, partition_files)?;
+                    self.prepare_scan_store_and_files(
+                        common,
+                        partition_files,
+                        Some(spark_plan.plan_id),
+                    )?;
                 let scan = self.build_parquet_scan_plan(
                     spark_plan.plan_id,
                     common,

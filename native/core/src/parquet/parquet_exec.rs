@@ -361,7 +361,7 @@ fn physical_object_store_scheme(object_store_url: &ObjectStoreUrl) -> &str {
         if let Some((hash, backend)) = identity.split_once('-') {
             if hash.len() == 16
                 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && matches!(backend, "native" | "hdfs")
+                && matches!(backend, "native" | "hdfs" | "jvm")
             {
                 return physical_scheme;
             }

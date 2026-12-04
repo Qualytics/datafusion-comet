@@ -42,6 +42,7 @@ use datafusion::execution::object_store::{
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::ColumnarValue;
 use datafusion_comet_common::SparkError;
+use datafusion_comet_jni_bridge::RangeReader;
 use datafusion_comet_spark_expr::{spark_cast, EvalMode, SparkCastOptions};
 use log::debug;
 use object_store::path::Path;
@@ -60,6 +61,7 @@ use std::{fmt::Debug, hash::Hash, sync::Arc};
 use url::Url;
 
 use super::objectstore;
+use super::objectstore::jvm::{is_jvm_scheme, JvmObjectStore, COMET_JVM_SCHEMES_KEY};
 use super::objectstore::s3_blob_fs_support::{
     normalize_object_store_url, NormalizedObjectStoreUrl,
 };
@@ -1023,6 +1025,59 @@ pub(crate) fn object_store_url_key(normalized: &NormalizedObjectStoreUrl) -> (St
     let url = &normalized.url;
     let url_key = format!("{}://{}", url.scheme(), object_store_authority(url));
     (url_key, normalized.is_hdfs)
+}
+
+/// Registers the object store a Parquet scan reads `url` through. A scheme listed in
+/// `fs.comet.jvm.schemes` is read through `jvm_reader`, the scan's own reader, and fails without
+/// one. Every other scheme is resolved by [`prepare_object_store_with_configs`].
+///
+/// The JVM route is decided first, on the URL as written and before any alias rewrite or native
+/// option is read, so that Hadoop sees the path the scan was given and no native credential is
+/// needed. Only a Parquet scan takes it: writers and the other scans do not call this, and keep
+/// their routing whatever the list holds.
+///
+/// A JVM store holds its scan's reader, which is closed when the task ends, so each call builds
+/// a store of its own and registers it under a URL no other scan or task attempt shares. It never
+/// enters [`object_store_cache`].
+pub(crate) fn prepare_scan_object_store(
+    runtime_env: Arc<RuntimeEnv>,
+    url: String,
+    object_store_configs: &HashMap<String, String>,
+    jvm_reader: Option<&Arc<dyn RangeReader>>,
+) -> Result<(ObjectStoreUrl, Path, ObjectStoreBackend), ExecutionError> {
+    if let Some(parsed) = jvm_scan_url(&url, object_store_configs)? {
+        let reader = jvm_reader.ok_or_else(|| {
+            ExecutionError::GeneralError(format!(
+                "The {} scheme is listed in {COMET_JVM_SCHEMES_KEY}, but this scan has no JVM \
+                 range reader",
+                parsed.scheme()
+            ))
+        })?;
+        let path = Path::from_url_path(parsed.path())
+            .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
+        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader))?;
+        let object_store_url = store.registration_url().clone();
+        runtime_env.register_object_store(object_store_url.as_ref(), Arc::new(store));
+        // Like libhdfs, the JVM has its own range-read API whatever the scheme looks like.
+        return Ok((object_store_url, path, ObjectStoreBackend::Other));
+    }
+    prepare_object_store_with_configs(runtime_env, url, object_store_configs)
+}
+
+/// `url` parsed as written when its scheme is listed in `fs.comet.jvm.schemes`, which a Parquet
+/// scan reads through the JVM; `None` for every other scheme.
+pub(crate) fn jvm_scan_url(
+    url: &str,
+    object_store_configs: &HashMap<String, String>,
+) -> Result<Option<Url>, ExecutionError> {
+    if !object_store_configs.contains_key(COMET_JVM_SCHEMES_KEY) {
+        return Ok(None);
+    }
+    // Normalization reports a URL that does not parse without quoting it.
+    let Ok(parsed) = Url::parse(url) else {
+        return Ok(None);
+    };
+    Ok(is_jvm_scheme(&parsed, object_store_configs).then_some(parsed))
 }
 
 /// Same as [`prepare_object_store_with_configs`], but takes an already-computed

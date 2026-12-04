@@ -119,7 +119,7 @@ to protobuf and implements the partitioning logic in Rust.
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                         CometShuffleManager                             │
-│  - Extends Spark's ShuffleManager                                       │
+│  - Extends Spark's SortShuffleManager                                   │
 │  - Routes to appropriate writer/reader based on ShuffleHandle type      │
 └─────────────────────────────────────────────────────────────────────────┘
                                     │
@@ -152,7 +152,7 @@ to protobuf and implements the partitioning logic in Rust.
 
 | Class                    | Location                                   | Description                                                                                                                                      |
 | ------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Entry point. Extends Spark's `ShuffleManager`. Selects writer/reader based on handle type. Delegates non-Comet shuffles to `SortShuffleManager`. |
+| `CometShuffleManager`    | `.../shuffle/CometShuffleManager.scala`    | Extends Spark's `SortShuffleManager`. Selects Comet writers and readers for Comet handles. Spark handles all other shuffles and cleans up both kinds of output. |
 | `CometShuffleDependency` | `.../shuffle/CometShuffleDependency.scala` | Extends `ShuffleDependency`. Contains `shuffleType` (`CometColumnarShuffle` or `CometNativeShuffle`) and schema info.                            |
 
 ### Shuffle Handles

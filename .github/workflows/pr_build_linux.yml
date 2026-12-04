@@ -631,6 +631,8 @@ jobs:
               org.apache.spark.sql.comet.execution.arrow.CometArrowWriterSuite
               org.apache.spark.sql.comet.execution.arrow.CometStringWriterSuite
               org.apache.spark.sql.comet.execution.arrow.ArrowZstdCompressionCodecSuite
+              org.apache.spark.sql.comet.execution.arrow.SparkBinaryBufferBridgeSuite
+              org.apache.spark.sql.comet.execution.arrow.SparkBinaryBufferBorrowSuite
               org.apache.spark.sql.CometSparkInternalFunctionsSuite
           - name: "expressions"
             value: |

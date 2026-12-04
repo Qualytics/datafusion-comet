@@ -382,9 +382,12 @@ case class CometScanExec(
     val hadoopConf = relation.sparkSession.sessionState.newHadoopConfWithOptions(relation.options)
     val s3CompliantSchemes = NativeConfig.resolveS3CompliantSchemes(hadoopConf)
     val libhdfsSchemes = NativeConfig.resolveLibhdfsSchemes(hadoopConf)
+    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
     CometScanUtils.packFilesPerStore(
       splitFiles,
-      file => NativeConfig.objectStoreKey(file.pathUri, s3CompliantSchemes, libhdfsSchemes)) {
+      file =>
+        NativeConfig
+          .objectStoreKey(file.pathUri, s3CompliantSchemes, libhdfsSchemes, jvmSchemes)) {
       files => FilePartition.getFilePartitions(relation.sparkSession, files, maxSplitBytes)
     }
   }

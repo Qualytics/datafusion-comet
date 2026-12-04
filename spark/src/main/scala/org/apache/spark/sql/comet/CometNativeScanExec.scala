@@ -20,6 +20,7 @@
 package org.apache.spark.sql.comet
 
 import org.apache.spark.{Partition, TaskContext}
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst._
@@ -37,6 +38,7 @@ import org.apache.spark.util.collection._
 
 import com.google.common.base.Objects
 
+import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.CometParquetUtils
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.QueryPlanSerde.exprToProto
@@ -244,6 +246,30 @@ case class CometNativeScanExec(
 
   def perPartitionFilePaths: Array[Seq[String]] = serializedPartitionData._3
 
+  /**
+   * The Hadoop configuration of this scan, broadcast for its tasks and keyed by the scan
+   * operator's `plan_id`, when the scan has a file whose scheme is listed in
+   * `fs.comet.jvm.schemes`; None otherwise. Native reads such a file through a `JvmRangeReader`
+   * that each task builds from this configuration, as Spark's own Parquet reader builds its
+   * FileSystem from a broadcast one. It is the session's configuration with the relation's
+   * options, which the object store options in the plan are derived from but do not carry in
+   * full.
+   */
+  @transient lazy val rangeReaderConf: Option[(Int, Broadcast[SerializableConfiguration])] = {
+    val hadoopConf = relation.sparkSession.sessionState
+      .newHadoopConfWithOptions(relation.options)
+    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
+    val readsThroughJvm = jvmSchemes.nonEmpty && perPartitionFilePaths.exists(
+      _.exists(path => NativeConfig.schemeOfPath(path).exists(jvmSchemes.contains)))
+    if (readsThroughJvm) {
+      Some(
+        nativeOp.getPlanId -> relation.sparkSession.sparkContext
+          .broadcast(new SerializableConfiguration(hadoopConf)))
+    } else {
+      None
+    }
+  }
+
   override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val nativeMetrics = CometMetricNode.fromCometPlan(this)
     val serializedPlan = CometExec.serializeNativePlan(nativeOp)
@@ -274,7 +300,8 @@ case class CometNativeScanExec(
       broadcastedHadoopConfForEncryption,
       encryptedFilePaths,
       perPartitionFilePaths = perPartitionFilePaths,
-      outputTypes = output.map(_.dataType)) {
+      outputTypes = output.map(_.dataType),
+      rangeReaderConfs = rangeReaderConf.toMap) {
       override def compute(split: Partition, context: TaskContext): Iterator[ColumnarBatch] = {
         // Register before super.compute creates the CometExecIterator, so this listener runs
         // after the iterator's close has published the final scan metrics.

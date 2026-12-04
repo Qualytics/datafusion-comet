@@ -61,7 +61,7 @@ use std::{fmt::Debug, hash::Hash, sync::Arc};
 use url::Url;
 
 use super::objectstore;
-use super::objectstore::jvm::{is_jvm_scheme, JvmObjectStore, COMET_JVM_SCHEMES_KEY};
+use super::objectstore::jvm::{is_jvm_scheme, JvmObjectStore, ScanFile, COMET_JVM_SCHEMES_KEY};
 use super::objectstore::s3_blob_fs_support::{
     normalize_object_store_url, NormalizedObjectStoreUrl,
 };
@@ -754,9 +754,17 @@ fn uses_azure_container_key(scheme: &str) -> bool {
         || scheme.starts_with("abfss+comet-")
 }
 
+/// True for the registration URL of a store read through the JVM (see `JvmObjectStore`).
+fn is_jvm_registration_scheme(scheme: &str) -> bool {
+    scheme
+        .rsplit_once("+comet-")
+        .is_some_and(|(_, identity)| identity.ends_with("-jvm"))
+}
+
 pub(crate) fn object_store_authority(url: &Url) -> Cow<'_, str> {
-    if uses_azure_container_key(url.scheme()) {
-        // ABFS URLs encode the container in the userinfo.
+    if uses_azure_container_key(url.scheme()) || is_jvm_registration_scheme(url.scheme()) {
+        // ABFS URLs encode the container in the userinfo, and Hadoop reads the userinfo of any
+        // scheme it serves.
         authority_without_password(url)
     } else {
         Cow::Borrowed(&url[url::Position::BeforeHost..url::Position::AfterPort])
@@ -1056,17 +1064,21 @@ pub(crate) fn prepare_scan_object_store(
         })?;
         let path = Path::from_url_path(parsed.path())
             .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
-        // The lengths the scan has for the files this store serves, keyed as DataFusion asks
-        // for them. A file whose URL does not parse is left out and costs one status call.
-        let known_lengths = jvm_file_lengths
+        // The files the scan lists, keyed as DataFusion asks for them. A file whose URL does
+        // not parse is left out; it is then read under a rebuilt URI, after one status call.
+        let files = jvm_file_lengths
             .iter()
             .filter_map(|(file, length)| {
-                let file = jvm_scan_url(file, object_store_configs).ok()??;
-                let location = Path::from_url_path(file.path()).ok()?;
-                Some((location, *length))
+                let url = jvm_scan_url(file, object_store_configs).ok()??;
+                let location = Path::from_url_path(url.path()).ok()?;
+                let file = ScanFile {
+                    uri: file.to_string(),
+                    length: *length,
+                };
+                Some((location, file))
             })
             .collect();
-        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader), known_lengths)?;
+        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader), files)?;
         let object_store_url = store.registration_url().clone();
         runtime_env.register_object_store(object_store_url.as_ref(), Arc::new(store));
         // Like libhdfs, the JVM has its own range-read API whatever the scheme looks like.
@@ -2175,6 +2187,10 @@ mod tests {
                 "bucket:9000",
             ),
             ("hdfs://nn:8020/t", "nn:8020"),
+            (
+                "wasbs+comet-0123456789abcdef-jvm://data:SECRET@acct.blob.core.windows.net/",
+                "data@acct.blob.core.windows.net",
+            ),
         ] {
             let parsed = url::Url::parse(url).unwrap();
             assert_eq!(super::object_store_authority(&parsed), expected, "{url}");

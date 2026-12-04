@@ -1641,10 +1641,13 @@ object CometScanRule extends Logging {
     // Only object_store-native schemes are probed: aliases (normalized to s3:// natively) and
     // libhdfs schemes route elsewhere. Root paths only -- a rejected character deeper in the tree
     // still fails at execution.
+    // A root read through the JVM has no native store to ask, but native still parses its path
+    // into a key, so the path is probed under a scheme every build knows.
     roots
       .find(root =>
-        root.scheme.isDefined && !root.isJvm && !root.isLibhdfs && !root.isAlias &&
-          !objectStoreAcceptsPath(root.uri))
+        root.scheme.isDefined && !root.isLibhdfs && !root.isAlias &&
+          !objectStoreAcceptsPath(
+            if (root.isJvm) new URI("file", "", root.uri.getPath, null) else root.uri))
       .map(root =>
         s"$scanName cannot open path '${root.uri}': object_store " +
           "rejects it (e.g. an unsupported character in the path)")

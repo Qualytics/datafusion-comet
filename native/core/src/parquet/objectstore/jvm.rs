@@ -36,6 +36,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion_comet_jni_bridge::{FileStatus, RangeReader};
 use futures::stream::{self, BoxStream, StreamExt};
 use object_store::path::Path;
+use object_store::{coalesce_ranges, OBJECT_STORE_COALESCE_DEFAULT};
 use object_store::{
     Attributes, CopyOptions, Error, GetOptions, GetResult, GetResultPayload, ListResult,
     MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
@@ -69,16 +70,25 @@ pub(crate) fn is_jvm_scheme(url: &Url, object_store_configs: &HashMap<String, St
 pub(crate) struct JvmObjectStore {
     /// `scheme://authority` of the files, as the scan wrote them: Hadoop reads the whole
     /// authority, user info included (the container of `wasbs://container@account/`).
-    base: String,
+    base: Url,
     /// `base` without a password, for messages.
     display: String,
     registration_url: ObjectStoreUrl,
     reader: Arc<dyn RangeReader>,
-    /// The lengths the scan already has for its files. A file listed here is read without
-    /// asking the file system for its status.
-    known_lengths: HashMap<Path, u64>,
+    /// The files the scan lists, with the URI and the length it has for each. Such a file is
+    /// read under the URI Spark wrote, without asking the file system for its status.
+    files: HashMap<Path, ScanFile>,
     /// The status of every other file, asked for once.
     statuses: Mutex<HashMap<Path, FileStatus>>,
+}
+
+/// A file as the scan lists it.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanFile {
+    /// The file's URI exactly as Spark wrote it, which is what Spark's own reader opens.
+    pub(crate) uri: String,
+    /// The file's length in bytes.
+    pub(crate) length: u64,
 }
 
 /// The authority of `url` as the scan wrote it, user info included.
@@ -88,11 +98,11 @@ pub(crate) fn jvm_authority(url: &Url) -> &str {
 
 impl JvmObjectStore {
     /// A store for the files under the scheme and authority of `url`, read through `reader`.
-    /// `known_lengths` holds the length of each file the scan already knows.
+    /// `files` holds the files the scan lists, by the location DataFusion asks for them under.
     pub(crate) fn try_new(
         url: &Url,
         reader: Arc<dyn RangeReader>,
-        known_lengths: HashMap<Path, u64>,
+        files: HashMap<Path, ScanFile>,
     ) -> std::result::Result<Self, ExecutionError> {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
         let instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
@@ -105,12 +115,14 @@ impl JvmObjectStore {
             url.scheme(),
             authority_without_password(url)
         ))?;
+        let base = Url::parse(&format!("{}://{}", url.scheme(), jvm_authority(url)))
+            .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
         Ok(Self {
-            base: format!("{}://{}", url.scheme(), jvm_authority(url)),
+            base,
             display: display_authority(url),
             registration_url,
             reader,
-            known_lengths,
+            files,
             statuses: Mutex::new(HashMap::new()),
         })
     }
@@ -120,10 +132,30 @@ impl JvmObjectStore {
         &self.registration_url
     }
 
-    /// The complete URI of `location`, as the JVM reader takes it. Not percent-encoded:
-    /// Hadoop's `Path(String)` reads a path literally.
+    /// The URI of `location` that the JVM reader opens: the one Spark wrote for a file the scan
+    /// lists, and otherwise the location under this store's scheme and authority, with each
+    /// segment percent-encoded.
     fn uri(&self, location: &Path) -> String {
-        format!("{}/{}", self.base, location.as_ref())
+        if let Some(file) = self.files.get(location) {
+            return file.uri.clone();
+        }
+        let mut uri = self.base.clone();
+        match uri.path_segments_mut() {
+            Ok(mut segments) => {
+                segments.extend(location.parts().map(|part| part.as_ref().to_string()));
+            }
+            // Only a URL without an authority has no segments, and a store always has one.
+            Err(()) => return format!("{}/{}", self.base, location.as_ref()),
+        }
+        uri.into()
+    }
+
+    /// The length of `location`: the one the scan lists, or else the one the file system reports.
+    async fn length(&self, location: &Path) -> Result<u64> {
+        match self.files.get(location) {
+            Some(file) => Ok(file.length),
+            None => Ok(self.status(location).await?.length),
+        }
     }
 
     async fn status(&self, location: &Path) -> Result<FileStatus> {
@@ -179,16 +211,20 @@ impl JvmObjectStore {
 }
 
 fn read_error(error: datafusion::error::DataFusionError) -> Error {
-    Error::Generic {
-        store: STORE,
-        source: Box::new(error),
+    match error {
+        // The reader reports a missing file as the object store's own error.
+        datafusion::error::DataFusionError::ObjectStore(error) => *error,
+        error => Error::Generic {
+            store: STORE,
+            source: Box::new(error),
+        },
     }
 }
 
 impl Debug for JvmObjectStore {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("JvmObjectStore")
-            .field("base", &self.display)
+            .field("store", &self.display)
             .finish_non_exhaustive()
     }
 }
@@ -230,7 +266,7 @@ impl ObjectStore for JvmObjectStore {
         // A file whose length the scan supplied costs no status call: neither here nor when the
         // JVM opens it. Its modification time is then unknown and reported as the epoch; the
         // Parquet reader takes a file's metadata from the scan, not from this result.
-        let known_length = self.known_lengths.get(location).copied();
+        let known_length = self.files.get(location).map(|file| file.length);
         let (length, last_modified) = match known_length {
             Some(length) => (length, DateTime::<Utc>::default()),
             None => {
@@ -265,6 +301,32 @@ impl ObjectStore for JvmObjectStore {
             range,
             attributes: Attributes::default(),
         })
+    }
+
+    /// Fetches `ranges` as the default does, coalescing neighbours into one read each, after
+    /// checking them against the file's length. A read past the end is clamped, and slicing a
+    /// clamped read for a range that lies beyond it would panic.
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        let length = self.length(location).await?;
+        if let Some(range) = ranges
+            .iter()
+            .find(|range| range.start > range.end || range.end > length)
+        {
+            return Err(Error::Generic {
+                store: STORE,
+                source: format!(
+                    "Range {}..{} is outside of {location}, which is {length} bytes long",
+                    range.start, range.end
+                )
+                .into(),
+            });
+        }
+        coalesce_ranges(
+            ranges,
+            |range| self.read(location, Some(length), range),
+            OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await
     }
 
     fn delete_stream(
@@ -305,10 +367,7 @@ mod tests {
     impl RangeReader for MemoryReader {
         fn status(&self, path: &str) -> DataFusionResult<FileStatus> {
             self.status_calls.fetch_add(1, Ordering::SeqCst);
-            let file = self
-                .files
-                .get(path)
-                .ok_or_else(|| DataFusionError::Execution(format!("no file {path}")))?;
+            let file = self.files.get(path).ok_or_else(|| missing(path))?;
             Ok(FileStatus {
                 length: file.len() as u64,
                 modification_time_ms: 1_700_000_000_000,
@@ -327,11 +386,19 @@ mod tests {
                 file_length.is_some(),
                 "a read always knows the file's length"
             );
-            let file = &self.files[path];
+            let file = self.files.get(path).ok_or_else(|| missing(path))?;
             let start = offset as usize;
             buffer.copy_from_slice(&file[start..start + buffer.len()]);
             Ok(())
         }
+    }
+
+    /// What the JVM reader returns for a `FileNotFoundException`.
+    fn missing(path: &str) -> DataFusionError {
+        DataFusionError::ObjectStore(Box::new(Error::NotFound {
+            path: path.to_string(),
+            source: format!("no file {path}").into(),
+        }))
     }
 
     fn store(url: &str, files: &[(&str, &[u8])]) -> (JvmObjectStore, Arc<MemoryReader>) {
@@ -355,7 +422,7 @@ mod tests {
     async fn reads_ranges_through_the_reader_with_the_uri_as_written() {
         let (store, reader) = store(
             "gs://bucket/ignored",
-            &[("gs://bucket/dir a/part=1/f.parquet", b"0123456789")],
+            &[("gs://bucket/dir%20a/part=1/f.parquet", b"0123456789")],
         );
         let location = Path::from_url_path("/dir%20a/part=1/f.parquet").unwrap();
 
@@ -427,6 +494,48 @@ mod tests {
         );
     }
 
+    /// A file the scan lists is opened under the URI Spark wrote for it, whatever its encoding.
+    #[tokio::test]
+    async fn a_listed_file_is_read_under_the_uri_the_scan_wrote() {
+        let written = "gs://user%40corp@bucket/t/a%20b/%5Bx%5D.parquet";
+        let url = Url::parse(written).unwrap();
+        let location = Path::from_url_path(url.path()).unwrap();
+        let reader = Arc::new(MemoryReader {
+            files: HashMap::from([(written.to_string(), b"abc".to_vec())]),
+            ..Default::default()
+        });
+        let store = JvmObjectStore::try_new(
+            &url,
+            Arc::clone(&reader) as Arc<dyn RangeReader>,
+            HashMap::from([(
+                location.clone(),
+                ScanFile {
+                    uri: written.to_string(),
+                    length: 3,
+                },
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_range(&location, 0..3).await.unwrap().as_ref(),
+            b"abc"
+        );
+    }
+
+    /// A range the file does not hold is an error, also when it is fetched with one it does.
+    #[tokio::test]
+    async fn ranges_outside_the_file_fail_without_a_read() {
+        let (store, reader) = store("gs://bucket/x", &[("gs://bucket/f.parquet", b"0123456789")]);
+        let location = Path::from("f.parquet");
+        for ranges in [vec![8..10, 12..14], vec![0..2, 9..11], vec![20..30]] {
+            let error = store.get_ranges(&location, &ranges).await.unwrap_err();
+            assert!(error.to_string().contains("is outside of"), "{error}");
+        }
+        assert_eq!(reader.read_calls.load(Ordering::SeqCst), 0);
+        let whole = store.get_ranges(&location, &[0..2, 8..10]).await.unwrap();
+        assert_eq!(whole[1].as_ref(), b"89");
+    }
+
     /// The scan lists its files with their lengths, so reading one asks for no status.
     #[tokio::test]
     async fn a_file_of_known_length_is_read_without_a_status_call() {
@@ -439,7 +548,13 @@ mod tests {
         let store = JvmObjectStore::try_new(
             &Url::parse(file).unwrap(),
             Arc::clone(&reader) as Arc<dyn RangeReader>,
-            HashMap::from([(location.clone(), 10)]),
+            HashMap::from([(
+                location.clone(),
+                ScanFile {
+                    uri: file.to_string(),
+                    length: 10,
+                },
+            )]),
         )
         .unwrap();
 
@@ -563,10 +678,12 @@ mod tests {
     async fn fails_reads_the_reader_fails_and_everything_that_is_not_a_read() {
         let (store, _) = store("gs://bucket/x", &[]);
         let location = Path::from("missing.parquet");
+        // A missing file is the object store's NotFound, which Spark reports as a missing file.
         let error = store.get_range(&location, 0..1).await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("no file gs://bucket/missing.parquet"));
+        assert!(
+            matches!(&error, Error::NotFound { path, .. } if path == "gs://bucket/missing.parquet"),
+            "{error}"
+        );
 
         let put = store.put(&location, PutPayload::from_static(b"x")).await;
         assert!(matches!(put, Err(Error::NotImplemented { .. })));

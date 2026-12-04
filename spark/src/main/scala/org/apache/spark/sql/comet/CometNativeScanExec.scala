@@ -214,7 +214,8 @@ case class CometNativeScanExec(
     }
 
     // Get file partitions from CometScanExec (handles bucketing, etc.)
-    val filePartitions = scan.getFilePartitions()
+    val filePartitions = scan.getFilePartitions(Some(
+      NativeConfig.plannedJvmSchemes(nativeOp.getNativeScan.getCommon.getObjectStoreOptionsMap)))
 
     // Serialize each partition's files
     import org.apache.comet.serde.operator.partition2Proto

@@ -59,6 +59,21 @@ impl Debug for dyn RangeReader {
     }
 }
 
+/// The error of a failed upcall for `path`. A Java `FileNotFoundException` becomes the object
+/// store's `NotFound`, which is reported to Spark as a missing file; every other exception keeps
+/// its throwable.
+fn upcall_error(path: &str, exception: CometError) -> DataFusionError {
+    match &exception {
+        CometError::JavaException { class, .. } if class == "java.io.FileNotFoundException" => {
+            DataFusionError::ObjectStore(Box::new(datafusion::object_store::Error::NotFound {
+                path: path.to_string(),
+                source: Box::new(exception),
+            }))
+        }
+        _ => exception.into(),
+    }
+}
+
 /// Reads through a JVM `org.apache.comet.objectstore.JvmRangeReader` from any native thread.
 ///
 /// A read hands the JVM a direct `ByteBuffer` over the caller's buffer, so the bytes land in
@@ -106,6 +121,7 @@ impl JavaRangeReader {
 
 impl RangeReader for JavaRangeReader {
     fn status(&self, path: &str) -> Result<FileStatus> {
+        let path_str = path;
         JVMClasses::with_env(|env| {
             let path = env.new_string(path).map_err(CometError::from)?;
             // SAFETY: `status_method` was resolved against the reader's class with this exact
@@ -121,7 +137,7 @@ impl RangeReader for JavaRangeReader {
             // Inspect the pending exception before consuming the JNI result, so that its
             // throwable survives the DataFusion error boundary.
             if let Some(exception) = check_exception(env)? {
-                return Err(exception.into());
+                return Err(upcall_error(path_str, exception));
             }
             let array = result
                 .and_then(|value| value.l())
@@ -159,6 +175,7 @@ impl RangeReader for JavaRangeReader {
         let mut offset = i64::try_from(offset).map_err(|_| {
             DataFusionError::Execution(format!("Read offset {offset} exceeds the JVM's range"))
         })?;
+        let path_str = path;
         for chunk in buffer.chunks_mut(Self::MAX_READ_SIZE) {
             JVMClasses::with_env(|env| {
                 let path = env.new_string(path).map_err(CometError::from)?;
@@ -182,7 +199,7 @@ impl RangeReader for JavaRangeReader {
                     )
                 };
                 if let Some(exception) = check_exception(env)? {
-                    return Err(DataFusionError::from(exception));
+                    return Err(upcall_error(path_str, exception));
                 }
                 result.map_err(CometError::from)?;
                 Ok(())

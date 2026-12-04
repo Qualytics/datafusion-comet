@@ -598,10 +598,15 @@ class NativeConfigSuite extends AnyFunSuite with Matchers {
     // Two containers of one account are two stores for Hadoop, and so for the scan.
     val a = key(s"wasbs://a@$account/t/f.parquet", Set("wasbs"))
     val b = key(s"wasbs://b@$account/t/f.parquet", Set("wasbs"))
-    a shouldBe NativeConfig.ObjectStoreKey(s"wasbs://a@$account", isLibhdfs = false, isJvm = true)
+    (a.key, a.isLibhdfs, a.isJvm) shouldBe ((s"wasbs://a@$account", false, true))
     a should not be b
-    // The key is shown in messages, so it carries no password.
-    key(s"wasbs://a:secret@$account/t/f.parquet", Set("wasbs")) shouldBe a
+    a shouldBe key(s"wasbs://a@$account/other/g.parquet", Set("wasbs"))
+    // The key is shown in messages, so its text carries no password. It still tells two
+    // passwords apart, as native does.
+    val withPassword = key(s"wasbs://a:secret@$account/t/f.parquet", Set("wasbs"))
+    withPassword.toString shouldBe a.toString
+    withPassword should not be a
+    withPassword should not be key(s"wasbs://a:other@$account/t/f.parquet", Set("wasbs"))
     // A native read of the same scheme drops the user info, as native does.
     key("gs://user@bucket/f.parquet", Set.empty).key shouldBe "gs://bucket"
     key("gs://user@bucket/f.parquet", Set("gs")).key shouldBe "gs://user@bucket"

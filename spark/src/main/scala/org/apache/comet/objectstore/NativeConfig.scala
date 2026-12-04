@@ -225,7 +225,13 @@ object NativeConfig {
    * Native planning tells stores apart by both, since `s3` routed through libhdfs and native
    * `s3a` share a key.
    */
-  case class ObjectStoreKey(key: String, isLibhdfs: Boolean, isJvm: Boolean = false) {
+  case class ObjectStoreKey(
+      key: String,
+      isLibhdfs: Boolean,
+      isJvm: Boolean = false,
+      // The authority as written of a store read through the JVM, password included: two such
+      // stores that differ only in password are different stores, though `key` shows them alike.
+      private val jvmAuthority: Option[String] = None) {
     override def toString: String =
       if (isJvm) s"$key (JVM)" else if (isLibhdfs) s"$key (libhdfs)" else key
   }
@@ -242,8 +248,9 @@ object NativeConfig {
    * A scheme in `jvmSchemes`, which only the native Parquet scan passes, is read through the JVM:
    * it is decided first, on the scheme as written, and keeps its spelling like a libhdfs scheme.
    * Hadoop reads the whole authority, so the key of such a scheme keeps the user info (the
-   * container of `wasbs://container@account/`), without a password because the key is shown in
-   * messages. Native rejects a partition whose files differ only in password.
+   * container of `wasbs://container@account/`). The key is shown in messages, so its text leaves
+   * a password out, but two authorities that differ only in password are still different keys, as
+   * they are for native.
    */
   def objectStoreKey(
       uri: URI,
@@ -258,7 +265,8 @@ object NativeConfig {
       return ObjectStoreKey(
         s"$scheme://${authorityWithoutPassword(uri)}",
         isLibhdfs = false,
-        isJvm = true)
+        isJvm = true,
+        jvmAuthority = Some(Option(uri.getRawAuthority).getOrElse("")))
     }
     val isLibhdfs = libhdfsSchemes.contains(scheme)
     val isS3Alias = !isLibhdfs &&

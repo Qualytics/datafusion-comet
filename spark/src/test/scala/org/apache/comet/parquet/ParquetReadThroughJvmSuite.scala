@@ -208,6 +208,27 @@ class ParquetReadThroughJvmSuite extends CometTestBase with AdaptiveSparkPlanHel
     assert(calls > 0)
   }
 
+  test("a file deleted after planning is reported as Spark reports a missing file") {
+    val dir = localDir("deleted")
+    spark.range(0, 100).toDF("id").repartition(1).write.parquet(dir)
+    withSQLConf(CometConf.COMET_JVM_SCHEMES_KEY -> ReadTrackingFileSystem.SCHEME) {
+      val df = spark.read.parquet(ReadTrackingFileSystem.PREFIX + dir)
+      assert(nativeScans(df).size == 1)
+      FileUtils.listFiles(new File(dir), Array("parquet"), true).asScala.foreach { file =>
+        assert(file.delete())
+      }
+      var error: Throwable = intercept[Throwable](df.collect())
+      val messages = scala.collection.mutable.ArrayBuffer[String]()
+      while (error != null) {
+        messages += s"${error.getClass.getName}: ${error.getMessage}"
+        error = error.getCause
+      }
+      assert(
+        messages.exists(_.contains("It is possible the underlying files have been updated")),
+        messages.mkString("\n  "))
+    }
+  }
+
   test("without the scheme list, a scheme no native store knows falls back to Spark") {
     val dir = localDir("tracking-fallback")
     spark.range(0, 10).toDF("id").write.parquet(dir)

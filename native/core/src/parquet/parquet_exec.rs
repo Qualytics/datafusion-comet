@@ -648,6 +648,14 @@ mod tests {
             ),
             "abfss://container@account.dfs.core.windows.net/"
         );
+        // Hadoop reads the user info of any scheme it serves, so a store read through the JVM
+        // keeps it.
+        assert_eq!(
+            encryption_uri(
+                "wasbs+comet-0123456789abcdef-jvm://container@account.blob.core.windows.net/"
+            ),
+            "wasbs://container@account.blob.core.windows.net/"
+        );
         // A physical custom scheme containing a similar, incomplete suffix is not
         // itself a synthetic registration URL.
         for scheme in ["custom+comet-name", "custom+comet-1234-native"] {

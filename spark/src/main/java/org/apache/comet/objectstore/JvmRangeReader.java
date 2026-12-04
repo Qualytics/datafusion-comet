@@ -22,8 +22,12 @@ package org.apache.comet.objectstore;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.security.PrivilegedExceptionAction;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -68,8 +72,8 @@ public final class JvmRangeReader implements Closeable {
   static final int COPY_CHUNK_BYTES = 8 * 1024 * 1024;
 
   /**
-   * The Hadoop configuration key for the most streams one reader keeps open. A scan reads its files
-   * one after another, so a few are enough.
+   * The Hadoop configuration key for the most streams one reader keeps open: at least 1, which a
+   * smaller value is raised to. A scan reads its files one after another, so a few are enough.
    */
   public static final String MAX_OPEN_FILES_KEY = "fs.comet.jvm.max.open.files";
 
@@ -88,8 +92,9 @@ public final class JvmRangeReader implements Closeable {
   private final ClassLoader classLoader;
   private final int maxOpenFiles;
   private final ConcurrentHashMap<String, OpenFile> files = new ConcurrentHashMap<>();
-  // Guards openStreams, the number of places taken for open streams. Never taken while holding
-  // the monitor of an OpenFile; an OpenFile's monitor may be taken while holding it.
+  // Guards openStreams, the number of places taken for streams that are open or being opened or
+  // closed, and the stream fields of every OpenFile. Never held across a call to a file system,
+  // so a stalled open or close delays no other file's reads.
   private final Object streams = new Object();
   private int openStreams;
   // Orders the uses of this reader's streams, to find the one idle longest.
@@ -172,14 +177,23 @@ public final class JvmRangeReader implements Closeable {
    */
   @Override
   public void close() throws IOException {
-    closed = true;
+    List<FSDataInputStream> open = new ArrayList<>();
     synchronized (streams) {
+      closed = true;
+      for (OpenFile file : files.values()) {
+        if (file.in != null) {
+          open.add(file.in);
+          file.in = null;
+          openStreams--;
+        }
+      }
       streams.notifyAll();
     }
+    files.clear();
     IOException failure = null;
-    for (OpenFile file : files.values()) {
+    for (FSDataInputStream stream : open) {
       try {
-        file.close();
+        stream.close();
       } catch (IOException e) {
         if (failure == null) {
           failure = e;
@@ -188,7 +202,6 @@ public final class JvmRangeReader implements Closeable {
         }
       }
     }
-    files.clear();
     if (failure != null) {
       throw failure;
     }
@@ -198,55 +211,18 @@ public final class JvmRangeReader implements Closeable {
     if (closed) {
       throw new IOException("The range reader of this scan is closed: cannot read " + path);
     }
-    return files.computeIfAbsent(path, OpenFile::new);
-  }
-
-  /**
-   * Takes one of the {@link #maxOpenFiles} places for an open stream, closing the stream that has
-   * been idle longest when none is free, and waiting for a read to return when none is idle.
-   */
-  private void reserveStream() throws IOException {
-    synchronized (streams) {
-      while (true) {
-        if (closed) {
-          throw new IOException("The range reader of this scan is closed");
-        }
-        if (openStreams < maxOpenFiles) {
-          openStreams++;
-          return;
-        }
-        OpenFile idlest = null;
-        long idlestUse = Long.MAX_VALUE;
-        for (OpenFile file : files.values()) {
-          long lastUse = file.idleSince();
-          if (lastUse < idlestUse) {
-            idlest = file;
-            idlestUse = lastUse;
-          }
-        }
-        if (idlest != null) {
-          // A read may have taken the stream since it was found idle; either way, look again.
-          idlest.closeIfIdle();
-        } else {
-          try {
-            streams.wait();
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Interrupted while waiting to open a file");
-          }
-        }
+    OpenFile file = files.get(path);
+    if (file == null) {
+      // The path is the URI of a file split, which Spark's readers parse the same way.
+      Path parsed;
+      try {
+        parsed = new Path(new URI(path));
+      } catch (URISyntaxException e) {
+        throw new IOException("Cannot read " + path + ": not a valid URI", e);
       }
+      file = files.computeIfAbsent(path, ignored -> new OpenFile(parsed));
     }
-  }
-
-  /** Gives back a place taken with {@link #reserveStream}, or tells waiters a stream is idle. */
-  private void streamReturned(boolean closedStream) {
-    synchronized (streams) {
-      if (closedStream) {
-        openStreams--;
-      }
-      streams.notifyAll();
-    }
+    return file;
   }
 
   /** Runs {@code action} as the task's user, with the task's context class loader. */
@@ -266,21 +242,45 @@ public final class JvmRangeReader implements Closeable {
     }
   }
 
+  /** Waits on {@link #streams}, which the caller holds, for a stream to be returned. */
+  private void awaitStream() throws IOException {
+    try {
+      streams.wait();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("Interrupted while waiting to open a file");
+    }
+  }
+
+  /** The open stream that no read holds and that was used longest ago, or null. */
+  private OpenFile idlestStream() {
+    OpenFile idlest = null;
+    for (OpenFile file : files.values()) {
+      if (file.in != null
+          && file.readers == 0
+          && (idlest == null || file.lastUse < idlest.lastUse)) {
+        idlest = file;
+      }
+    }
+    return idlest;
+  }
+
   /** One file of the scan: its status when asked for, and its stream while it is being read. */
   private final class OpenFile {
     private final Path path;
-    private FileStatus status;
+    private volatile FileStatus status;
+    // Guarded by `streams`: the stream when it is open, whether a read is opening it, the reads
+    // that hold it, and its last use.
     private FSDataInputStream in;
-    // The reads that hold the stream, and the last use of it, for closeIdleStreams.
+    private boolean opening;
     private int readers;
     private long lastUse;
     // Whether the stream reads into a ByteBuffer at a position. Reads of one file can overlap, so
     // this is only ever cleared.
     private volatile boolean readsIntoByteBuffer;
 
-    OpenFile(String path) {
-      // The path is taken literally, as Spark's readers take the path of a file split.
-      this.path = new Path(path);
+    OpenFile(Path path) {
+      this.path = path;
     }
 
     synchronized FileStatus status() throws IOException {
@@ -291,97 +291,101 @@ public final class JvmRangeReader implements Closeable {
       return status;
     }
 
-    /** The stream if it is open, held until {@link #release}; null if it is not. */
-    private synchronized FSDataInputStream acquireOpen() {
-      if (in == null) {
-        return null;
-      }
-      readers++;
-      lastUse = uses.incrementAndGet();
-      return in;
-    }
-
     /**
-     * The stream, held until {@link #release}. The caller has reserved a place for it, which is
-     * given back when another read opened the stream first or the open fails.
+     * The stream, held until {@link #release}. Opens it when it is not open, which takes one of the
+     * {@link #maxOpenFiles} places: a free one, or that of the stream idle longest, which is closed
+     * first, or else the first one a read returns.
      */
     private FSDataInputStream acquire(long fileLength) throws IOException {
-      boolean placeUsed = false;
-      try {
-        synchronized (this) {
-          if (in == null) {
-            in = open(fileLength);
-            placeUsed = true;
+      FSDataInputStream evicted = null;
+      synchronized (streams) {
+        while (true) {
+          if (closed) {
+            throw new IOException("The range reader of this scan is closed: cannot read " + path);
           }
-          readers++;
-          lastUse = uses.incrementAndGet();
-          return in;
+          if (in != null) {
+            readers++;
+            lastUse = uses.incrementAndGet();
+            return in;
+          }
+          if (opening) {
+            // Another read is opening this file.
+            awaitStream();
+            continue;
+          }
+          if (openStreams < maxOpenFiles) {
+            openStreams++;
+            break;
+          }
+          OpenFile idlest = idlestStream();
+          if (idlest != null) {
+            // Its place passes to this file.
+            evicted = idlest.in;
+            idlest.in = null;
+            break;
+          }
+          awaitStream();
         }
+        opening = true;
+      }
+      FSDataInputStream opened = null;
+      boolean kept = false;
+      try {
+        if (evicted != null) {
+          evicted.close();
+        }
+        opened = open(fileLength);
       } finally {
-        if (!placeUsed) {
-          streamReturned(true);
+        synchronized (streams) {
+          opening = false;
+          if (opened != null && !closed) {
+            in = opened;
+            readers++;
+            lastUse = uses.incrementAndGet();
+            kept = true;
+          } else {
+            openStreams--;
+          }
+          streams.notifyAll();
         }
       }
+      if (!kept) {
+        // The reader closed while the file was being opened.
+        opened.close();
+        throw new IOException("The range reader of this scan is closed: cannot read " + path);
+      }
+      return opened;
     }
 
     private FSDataInputStream open(long fileLength) throws IOException {
       FileSystem fs = path.getFileSystem(conf);
-      // The options are hints that a file system ignores when it does not know them: a Parquet
-      // read seeks between column chunks, and ABFS otherwise serializes positioned reads behind
-      // its read-ahead buffer.
+      // The read policy is a hint that a file system ignores when it does not know it: a Parquet
+      // read seeks between column chunks.
       FutureDataInputStreamBuilder builder =
           fs.openFile(path)
-              .opt("fs.option.openfile.read.policy", "parquet, columnar, vector, random")
-              .opt("fs.azure.buffered.pread.disable", "true");
+              .opt("fs.option.openfile.read.policy", "parquet, columnar, vector, random");
       // The status, or failing that the length, saves an object store an existence check.
-      if (status != null) {
-        builder = builder.withFileStatus(status);
+      FileStatus known = status;
+      if (known != null) {
+        builder = builder.withFileStatus(known);
       } else if (fileLength >= 0) {
         builder = builder.opt("fs.option.openfile.length", Long.toString(fileLength));
       }
       FSDataInputStream opened = FutureIO.awaitFuture(builder.build());
-      if (closed) {
-        opened.close();
-        throw new IOException("The range reader of this scan is closed: cannot read " + path);
-      }
       readsIntoByteBuffer = opened.hasCapability(StreamCapabilities.PREADBYTEBUFFER);
       FILES_OPENED.increment();
       return opened;
     }
 
     private void release() {
-      synchronized (this) {
+      synchronized (streams) {
         readers--;
+        streams.notifyAll();
       }
-      streamReturned(false);
-    }
-
-    /** The last use of the stream if it is open and no read holds it; otherwise the maximum. */
-    synchronized long idleSince() {
-      return in != null && readers == 0 ? lastUse : Long.MAX_VALUE;
-    }
-
-    /**
-     * Closes the stream if no read holds it, and says whether it did. Called with a place reserved
-     * for the stream, which is then free: the caller holds {@link #streams}.
-     */
-    synchronized boolean closeIfIdle() throws IOException {
-      if (in == null || readers != 0) {
-        return false;
-      }
-      FSDataInputStream stream = in;
-      in = null;
-      openStreams--;
-      stream.close();
-      return true;
     }
 
     void read(long fileLength, long offset, ByteBuffer target) throws IOException {
-      FSDataInputStream stream = acquireOpen();
-      if (stream == null) {
-        reserveStream();
-        stream = acquire(fileLength);
-      }
+      FSDataInputStream stream = acquire(fileLength);
       try {
         if (readsIntoByteBuffer) {
           try {
@@ -403,19 +407,6 @@ public final class JvmRangeReader implements Closeable {
         }
       } finally {
         release();
-      }
-    }
-
-    /** Closes the stream when the reader closes, whether or not a read holds it. */
-    void close() throws IOException {
-      FSDataInputStream stream;
-      synchronized (this) {
-        stream = in;
-        in = null;
-      }
-      if (stream != null) {
-        streamReturned(true);
-        stream.close();
       }
     }
   }

@@ -1593,7 +1593,8 @@ object CometConf extends ShimCometConf {
         "The most files one task keeps open per scan when it reads a scheme listed in " +
           s"`$COMET_JVM_SCHEMES_KEY`. An open file holds a connection of its file system's " +
           "pool. When a scan opens one more file than this, the file that has been idle " +
-          "longest is closed, and opened again if the scan returns to it.")
+          "longest is closed, and opened again if the scan returns to it. The minimum is 1, " +
+          "which a smaller value is raised to.")
       .intConf
       .createWithDefault(8)
 

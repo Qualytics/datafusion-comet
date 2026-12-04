@@ -197,6 +197,7 @@ mod comet_s3_credential_dispatcher;
 mod comet_task_memory_manager;
 mod comet_udf_bridge;
 mod output_stream_sink;
+mod range_reader;
 mod shuffle_block_iterator;
 mod shuffle_partition_pusher;
 
@@ -206,6 +207,7 @@ pub use comet_s3_credential_dispatcher::CometS3CredentialDispatcher;
 pub use comet_task_memory_manager::*;
 use comet_udf_bridge::CometUdfBridge;
 pub use output_stream_sink::{JavaOutputStreamSink, OutputStreamSink};
+pub use range_reader::{FileStatus, JavaRangeReader, RangeReader};
 use shuffle_block_iterator::CometShuffleBlockIterator;
 pub use shuffle_partition_pusher::{JavaShufflePartitionPusher, ShufflePartitionPusher};
 

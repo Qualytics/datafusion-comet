@@ -24,6 +24,7 @@ import java.nio.ByteBuffer
 import org.apache.spark.{CometTaskMemoryManager, TaskContext}
 import org.apache.spark.sql.comet.CometMetricNode
 
+import org.apache.comet.objectstore.JvmRangeReader
 import org.apache.comet.parquet.{CometFileKeyUnwrapper, HadoopFileOutput}
 import org.apache.comet.shuffle.ShufflePartitionPusher
 
@@ -112,6 +113,22 @@ class Native extends NativeBase {
    *   the file the plan's Parquet writer writes the bytes of.
    */
   @native def setOutputStream(plan: Long, output: HadoopFileOutput): Unit
+
+  /**
+   * Bind the reader through which one Parquet scan of an existing native query plan fetches the
+   * bytes of the files whose scheme is listed in `fs.comet.jvm.schemes`.
+   *
+   * The reader must be registered before the plan is executed. Its native global reference is
+   * released when the plan is released; the caller closes the reader after that.
+   *
+   * @param plan
+   *   the address of the native query plan.
+   * @param scanPlanId
+   *   the `plan_id` of the scan's operator in the serialized plan.
+   * @param reader
+   *   the scan's reader.
+   */
+  @native def setRangeReader(plan: Long, scanPlanId: Int, reader: JvmRangeReader): Unit
 
   /**
    * Execute a native query plan based on given input Arrow arrays.

@@ -66,9 +66,51 @@ fn partition(paths: &[&str]) -> SparkFilePartition {
 
 fn partitioned_files_error(paths: &[&str], options: &HashMap<String, String>) -> Option<String> {
     PhysicalPlanner::default()
-        .get_partitioned_files(&partition(paths), options)
+        .get_partitioned_files(&partition(paths), options, false)
         .err()
         .map(|e| e.to_string())
+}
+
+#[test]
+fn jvm_read_files_keep_their_url_as_written() {
+    // `s3a` is rewritten to `s3` for the native store, but a JVM read opens the path it was given.
+    let options = HashMap::from([("fs.comet.jvm.schemes".to_string(), "S3A, gs".to_string())]);
+    let planner = PhysicalPlanner::default();
+    let paths = [
+        "s3a://bucket/t/a%20b/f1.parquet",
+        "s3a://bucket/t/f2.parquet",
+    ];
+    let files = planner
+        .get_partitioned_files(&partition(&paths), &options, true)
+        .unwrap();
+    assert_eq!(files[0].object_meta.location.as_ref(), "t/a b/f1.parquet");
+
+    // Listed and unlisted schemes do not share a partition, and neither do two authorities,
+    // which for a JVM read includes the user info of any scheme.
+    for paths in [
+        ["gs://bucket/t/f1.parquet", "s3://bucket/t/f2.parquet"],
+        ["gs://bucket-a/t/f1.parquet", "gs://bucket-b/t/f2.parquet"],
+        ["gs://a@account/t/f1.parquet", "gs://b@account/t/f2.parquet"],
+        [
+            "gs://a:x@account/t/f1.parquet",
+            "gs://a:y@account/t/f2.parquet",
+        ],
+    ] {
+        let error = planner
+            .get_partitioned_files(&partition(&paths), &options, true)
+            .expect_err("a partition spanning two stores must not plan")
+            .to_string();
+        assert!(
+            error.contains("(JVM)"),
+            "error should name the backend: {error}"
+        );
+    }
+
+    // A scan that does not read through the JVM ignores the list.
+    let files = planner
+        .get_partitioned_files(&partition(&["gs://bucket/t/f1.parquet"]), &options, false)
+        .unwrap();
+    assert_eq!(files.len(), 1);
 }
 
 #[test]
@@ -143,7 +185,7 @@ fn scan_keeps_a_credential_free_path_for_timestamp_overflow() {
         ("file:/part%23one?sig=example#fragment", "file:/part%23one"),
     ] {
         let files = planner
-            .get_partitioned_files(&partition(&[original]), &HashMap::new())
+            .get_partitioned_files(&partition(&[original]), &HashMap::new(), false)
             .unwrap();
         let path = files[0].extensions.get::<SparkFilePath>().unwrap();
         assert_eq!(path.0.as_ref(), expected, "{original}");

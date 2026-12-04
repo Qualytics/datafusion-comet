@@ -30,6 +30,7 @@ import scala.util.control.NonFatal
 import org.apache.arrow.c.ArrowArrayStream
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.security.UserGroupInformation
 import org.apache.spark._
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
@@ -44,6 +45,7 @@ import org.apache.spark.util.SerializableConfiguration
 import org.apache.comet.CometConf._
 import org.apache.comet.Tracing.withTrace
 import org.apache.comet.exceptions.CometQueryExecutionException
+import org.apache.comet.objectstore.JvmRangeReader
 import org.apache.comet.parquet.{CometFileKeyUnwrapper, HadoopFileOutput}
 import org.apache.comet.serde.Config.ConfigMap
 import org.apache.comet.shuffle.ShufflePartitionPusher
@@ -84,6 +86,10 @@ import org.apache.comet.vector.NativeUtil
  * @param outputTypes
  *   The Spark types of the plan's output columns, if the caller knows them. Used only to check
  *   timestamp labels under `spark.comet.testing.strictTimestampLabels.enabled`.
+ * @param rangeReaderConfs
+ *   The Hadoop configuration of each Parquet scan of the plan that reads a scheme listed in
+ *   `fs.comet.jvm.schemes`, by the `plan_id` of the scan's operator. Each such scan fetches its
+ *   bytes through a [[JvmRangeReader]] built from its configuration and this task's user.
  */
 class CometExecIterator(
     val id: Long,
@@ -100,7 +106,8 @@ class CometExecIterator(
     shufflePartitionPusher: Option[ShufflePartitionPusher] = None,
     outputStream: Option[HadoopFileOutput] = None,
     capturePartitionOffsets: Boolean = false,
-    outputTypes: Seq[DataType] = Seq.empty)
+    outputTypes: Seq[DataType] = Seq.empty,
+    rangeReaderConfs: Map[Int, Broadcast[SerializableConfiguration]] = Map.empty)
     extends Iterator[ColumnarBatch]
     with Logging {
 
@@ -114,6 +121,20 @@ class CometExecIterator(
   private val taskCPUs = TaskContext.get().cpus().toLong
   private val taskMemory = CometExecIterator.taskMemory(TaskContext.get(), id)
   private val cometTaskMemoryManager = taskMemory.manager
+
+  // Built here, on the task's thread: native reads run on threads that carry neither the task's
+  // user nor its class loader, so the readers capture both now. A broadcast configuration is
+  // shared by the executor's tasks and a FileSystem may write to the one it is given, so each
+  // reader gets a copy.
+  private val rangeReaders: Map[Int, JvmRangeReader] =
+    if (rangeReaderConfs.isEmpty) {
+      Map.empty
+    } else {
+      val user = UserGroupInformation.getCurrentUser
+      rangeReaderConfs.map { case (scanPlanId, conf) =>
+        scanPlanId -> new JvmRangeReader(new Configuration(conf.value.value), user)
+      }
+    }
 
   private val plan = {
     val conf = SparkEnv.get.conf
@@ -170,6 +191,9 @@ class CometExecIterator(
         nativeLib.setShufflePartitionPusher(createdPlan, pusher)
       }
       outputStream.foreach(output => nativeLib.setOutputStream(createdPlan, output))
+      rangeReaders.foreach { case (scanPlanId, reader) =>
+        nativeLib.setRangeReader(createdPlan, scanPlanId, reader)
+      }
       createdPlan
     } catch {
       case failure: Throwable =>
@@ -196,6 +220,13 @@ class CometExecIterator(
           nativeLib.releasePlan(createdPlan)
         } catch {
           case releaseFailure: Throwable => failure.addSuppressed(releaseFailure)
+        }
+        rangeReaders.values.foreach { reader =>
+          try {
+            reader.close()
+          } catch {
+            case closeFailure: Throwable => failure.addSuppressed(closeFailure)
+          }
         }
         throw failure
     }
@@ -374,6 +405,9 @@ class CometExecIterator(
       // execution context frees this plan's task-shared memory pool reference and several JNI
       // global refs.
       attempt(nativeLib.releasePlan(plan))
+
+      // After the plan, which reads through them, is gone.
+      rangeReaders.values.foreach(reader => attempt(reader.close()))
 
       // Drops what the task's JVM UDFs keep for this plan, such as its dispatched kernels. `id` is
       // the plan id the native plan passed them.

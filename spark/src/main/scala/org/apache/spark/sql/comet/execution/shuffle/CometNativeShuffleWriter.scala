@@ -210,7 +210,8 @@ class CometNativeShuffleWriter[K, V](
       shufflePartitionPusher = remoteDestination.map(_.callback),
       // Only a local destination publishes partition offsets; RSS reports lengths through its
       // pusher instead.
-      capturePartitionOffsets = localOutput.isDefined)
+      capturePartitionOffsets = localOutput.isDefined,
+      rangeReaderConfs = ctx.rangeReaderConfs)
 
     // Register subqueries against the iterator id so native callbacks resolve them to values.
     ctx.subqueries.foreach { sub =>

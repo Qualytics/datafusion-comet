@@ -30,6 +30,7 @@ import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.types.StructType
 
+import org.apache.comet.CometConf
 import org.apache.comet.objectstore.NativeConfig
 
 object CometScanUtils {
@@ -188,6 +189,19 @@ object CometScanUtils {
           s"${scanOnlyLibhdfsSchemes.toSeq.sorted.mkString(", ")} listed for libhdfs only " +
           "through reader options")
     }
+    // Only the native Parquet scan reads through the JVM, so a scheme listed for it is left to
+    // Spark here rather than to a native store the list was meant to replace.
+    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
+    val jvmFileSchemes = inputPartitions.view
+      .flatMap(_.files.view.flatMap(file => NativeConfig.lowerScheme(file.pathUri)))
+      .filter(jvmSchemes.contains)
+      .toSet
+    if (jvmFileSchemes.nonEmpty) {
+      return Left(
+        s"$scanName does not support filesystem scheme(s) " +
+          s"${jvmFileSchemes.toSeq.sorted.mkString(", ")} listed in " +
+          s"${CometConf.COMET_JVM_SCHEMES_KEY}, which only the native Parquet scan reads")
+    }
     val multiStoreReason = multiStoreFallbackReason(
       scanName,
       inputPartitions.view.flatMap(_.files.view.map(_.pathUri)),
@@ -227,21 +241,23 @@ object CometScanUtils {
    * S3-compliant alias and another scheme, or when an alias path has no bucket and other S3 paths
    * would get its settings. A bucketed scan reads each table bucket as one partition, so its
    * paths must share one store. `scanName` starts the reason. `uris` is walked once, so a lazy
-   * view of a scan's files works.
+   * view of a scan's files works. `jvmSchemes` is as in `NativeConfig.objectStoreKey`.
    */
   def multiStoreFallbackReason(
       scanName: String,
       uris: Iterable[URI],
       s3CompliantSchemes: Set[String],
       libhdfsSchemes: Set[String],
-      isBucketedScan: Boolean): Option[String] = {
+      isBucketedScan: Boolean,
+      jvmSchemes: Set[String] = Set.empty): Option[String] = {
     // Schemes per native store, and per settings scope of the stores native reads itself. An
     // S3-family path is scoped by its bucket, which drops the port the store key keeps.
     val (schemesByStore, schemesByScope) =
       uris.foldLeft(
         (Map.empty[NativeConfig.ObjectStoreKey, Set[String]], Map.empty[String, Set[String]])) {
         case ((byStore, byScope), uri) =>
-          val store = NativeConfig.objectStoreKey(uri, s3CompliantSchemes, libhdfsSchemes)
+          val store =
+            NativeConfig.objectStoreKey(uri, s3CompliantSchemes, libhdfsSchemes, jvmSchemes)
           val scheme = Option(uri.getScheme).map(_.toLowerCase(Locale.ROOT)).getOrElse("file")
           val scope =
             if (NativeConfig.isS3FamilyScheme(scheme, s3CompliantSchemes)) {
@@ -251,7 +267,7 @@ object CometScanUtils {
             }
           (
             byStore.updated(store, byStore.getOrElse(store, Set.empty[String]) + scheme),
-            if (store.isLibhdfs) byScope
+            if (store.isLibhdfs || store.isJvm) byScope
             else byScope.updated(scope, byScope.getOrElse(scope, Set.empty[String]) + scheme))
       }
     val nativeScopes = schemesByScope.toSeq.sortBy(_._1)

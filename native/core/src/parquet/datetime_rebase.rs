@@ -74,11 +74,10 @@
 //! `IntegerWithRebaseUpdater` from the requested `DateType` alone, so the wrapper rebases the
 //! stored days beneath the schema adapter's `Int32 -> Date32` cast.
 //!
-//! Currently only enabled by the Delta scan arms via
+//! Enabled by NativeScan and the Delta scan arms via
 //! `SparkParquetOptions::rebase_from_file_metadata`, which also carries the session read modes
 //! ([`SessionRebaseModes`], forwarded from the JVM) that decide the policy for files without
-//! Spark writer metadata; the plain NativeScan keeps its documented no-rebase behavior (see
-//! the compatibility guide and issue #5010).
+//! Spark writer metadata.
 
 use std::collections::HashMap;
 use std::fmt::{self, Display};
@@ -932,8 +931,9 @@ impl SparkDatetimeRebaseExpr {
             "Native scan cannot rebase ancient values in column '{}': the file was written \
              with the legacy (hybrid Julian/Gregorian) calendar, or does not declare which \
              calendar it used, and {detail}. Reading it natively would return silently \
-             shifted values; disable the native Delta scan \
-             (spark.comet.scan.delta.enabled=false) to let Spark read this table",
+             shifted values; disable the native scan for this read \
+             (spark.comet.scan.enabled=false, or spark.comet.scan.delta.enabled=false for a \
+             Delta table) to let Spark read it",
             self.field.name(),
         ))
     }

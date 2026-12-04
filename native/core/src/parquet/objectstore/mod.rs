@@ -17,6 +17,7 @@
 
 pub mod azure;
 pub(crate) mod http_metrics;
+pub(crate) mod jvm;
 pub mod location_scoped;
 pub mod s3;
 pub mod s3_blob_fs_support;

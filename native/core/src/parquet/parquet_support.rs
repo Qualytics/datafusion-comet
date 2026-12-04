@@ -43,6 +43,7 @@ use datafusion::execution::object_store::{
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::ColumnarValue;
 use datafusion_comet_common::SparkError;
+use datafusion_comet_jni_bridge::RangeReader;
 use datafusion_comet_spark_expr::{spark_cast, EvalMode, SparkCastOptions};
 use log::debug;
 use object_store::path::Path;
@@ -61,6 +62,7 @@ use std::{fmt::Debug, hash::Hash, sync::Arc};
 use url::Url;
 
 use super::objectstore;
+use super::objectstore::jvm::{is_jvm_scheme, JvmObjectStore, ScanFile, COMET_JVM_SCHEMES_KEY};
 use super::objectstore::s3_blob_fs_support::{
     normalize_object_store_url, NormalizedObjectStoreUrl,
 };
@@ -763,9 +765,17 @@ fn uses_azure_container_key(scheme: &str) -> bool {
         || scheme.starts_with("abfss+comet-")
 }
 
+/// True for the registration URL of a store read through the JVM (see `JvmObjectStore`).
+fn is_jvm_registration_scheme(scheme: &str) -> bool {
+    scheme
+        .rsplit_once("+comet-")
+        .is_some_and(|(_, identity)| identity.ends_with("-jvm"))
+}
+
 pub(crate) fn object_store_authority(url: &Url) -> Cow<'_, str> {
-    if uses_azure_container_key(url.scheme()) {
-        // ABFS URLs encode the container in the userinfo.
+    if uses_azure_container_key(url.scheme()) || is_jvm_registration_scheme(url.scheme()) {
+        // ABFS URLs encode the container in the userinfo, and Hadoop reads the userinfo of any
+        // scheme it serves.
         authority_without_password(url)
     } else {
         Cow::Borrowed(&url[url::Position::BeforeHost..url::Position::AfterPort])
@@ -1034,6 +1044,74 @@ pub(crate) fn object_store_url_key(normalized: &NormalizedObjectStoreUrl) -> (St
     let url = &normalized.url;
     let url_key = format!("{}://{}", url.scheme(), object_store_authority(url));
     (url_key, normalized.is_hdfs)
+}
+
+/// Registers the object store a Parquet scan reads `url` through. A scheme listed in
+/// `fs.comet.jvm.schemes` is read through `jvm_reader`, the scan's own reader, and fails without
+/// one. Every other scheme is resolved by [`prepare_object_store_with_configs`].
+///
+/// The JVM route is decided first, on the URL as written and before any alias rewrite or native
+/// option is read, so that Hadoop sees the path the scan was given and no native credential is
+/// needed. Only a Parquet scan takes it: writers and the other scans do not call this, and keep
+/// their routing whatever the list holds.
+///
+/// A JVM store holds its scan's reader, which is closed when the task ends, so each call builds
+/// a store of its own and registers it under a URL no other scan or task attempt shares. It never
+/// enters [`object_store_cache`].
+pub(crate) fn prepare_scan_object_store(
+    runtime_env: Arc<RuntimeEnv>,
+    url: String,
+    object_store_configs: &HashMap<String, String>,
+    jvm_reader: Option<&Arc<dyn RangeReader>>,
+    jvm_file_lengths: &[(&str, u64)],
+) -> Result<(ObjectStoreUrl, Path, ObjectStoreBackend), ExecutionError> {
+    if let Some(parsed) = jvm_scan_url(&url, object_store_configs)? {
+        let reader = jvm_reader.ok_or_else(|| {
+            ExecutionError::GeneralError(format!(
+                "The {} scheme is listed in {COMET_JVM_SCHEMES_KEY}, but this scan has no JVM \
+                 range reader",
+                parsed.scheme()
+            ))
+        })?;
+        let path = Path::from_url_path(parsed.path())
+            .map_err(|e| ExecutionError::GeneralError(e.to_string()))?;
+        // The files the scan lists, keyed as DataFusion asks for them. A file whose URL does
+        // not parse is left out; it is then read under a rebuilt URI, after one status call.
+        let files = jvm_file_lengths
+            .iter()
+            .filter_map(|(file, length)| {
+                let url = jvm_scan_url(file, object_store_configs).ok()??;
+                let location = Path::from_url_path(url.path()).ok()?;
+                let file = ScanFile {
+                    uri: file.to_string(),
+                    length: *length,
+                };
+                Some((location, file))
+            })
+            .collect();
+        let store = JvmObjectStore::try_new(&parsed, Arc::clone(reader), files)?;
+        let object_store_url = store.registration_url().clone();
+        runtime_env.register_object_store(object_store_url.as_ref(), Arc::new(store));
+        // Like libhdfs, the JVM has its own range-read API whatever the scheme looks like.
+        return Ok((object_store_url, path, ObjectStoreBackend::Other));
+    }
+    prepare_object_store_with_configs(runtime_env, url, object_store_configs)
+}
+
+/// `url` parsed as written when its scheme is listed in `fs.comet.jvm.schemes`, which a Parquet
+/// scan reads through the JVM; `None` for every other scheme.
+pub(crate) fn jvm_scan_url(
+    url: &str,
+    object_store_configs: &HashMap<String, String>,
+) -> Result<Option<Url>, ExecutionError> {
+    if !object_store_configs.contains_key(COMET_JVM_SCHEMES_KEY) {
+        return Ok(None);
+    }
+    // Normalization reports a URL that does not parse without quoting it.
+    let Ok(parsed) = Url::parse(url) else {
+        return Ok(None);
+    };
+    Ok(is_jvm_scheme(&parsed, object_store_configs).then_some(parsed))
 }
 
 /// Same as [`prepare_object_store_with_configs`], but takes an already-computed
@@ -2089,6 +2167,10 @@ mod tests {
                 "bucket:9000",
             ),
             ("hdfs://nn:8020/t", "nn:8020"),
+            (
+                "wasbs+comet-0123456789abcdef-jvm://data:SECRET@acct.blob.core.windows.net/",
+                "data@acct.blob.core.windows.net",
+            ),
         ] {
             let parsed = url::Url::parse(url).unwrap();
             assert_eq!(super::object_store_authority(&parsed), expected, "{url}");

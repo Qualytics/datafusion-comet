@@ -360,7 +360,7 @@ fn physical_object_store_scheme(object_store_url: &ObjectStoreUrl) -> &str {
         if let Some((hash, backend)) = identity.split_once('-') {
             if hash.len() == 16
                 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && matches!(backend, "native" | "hdfs")
+                && matches!(backend, "native" | "hdfs" | "jvm")
             {
                 return physical_scheme;
             }
@@ -652,6 +652,14 @@ mod tests {
                 "abfss+comet-0123456789abcdef-native://container@account.dfs.core.windows.net/"
             ),
             "abfss://container@account.dfs.core.windows.net/"
+        );
+        // Hadoop reads the user info of any scheme it serves, so a store read through the JVM
+        // keeps it.
+        assert_eq!(
+            encryption_uri(
+                "wasbs+comet-0123456789abcdef-jvm://container@account.blob.core.windows.net/"
+            ),
+            "wasbs://container@account.blob.core.windows.net/"
         );
         // A physical custom scheme containing a similar, incomplete suffix is not
         // itself a synthetic registration URL.

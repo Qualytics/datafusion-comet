@@ -46,16 +46,21 @@ import org.apache.spark.unsafe.Platform
 private[arrow] object ArrowWriter {
   def create(root: VectorSchemaRoot, fixedWidthCapacity: Int): ArrowWriter = {
     require(fixedWidthCapacity >= 0, "Fixed-width capacity must be non-negative")
-    val children = root.getFieldVectors().asScala.map { vector =>
-      vector match {
-        case fixedWidth: BaseFixedWidthVector =>
-          fixedWidth.allocateNew(fixedWidthCapacity)
-        case _ =>
-          vector.allocateNew()
-      }
-      createFieldWriter(vector)
-    }
+    val children = root.getFieldVectors().asScala.map(allocateFieldWriter(_, fixedWidthCapacity))
     new ArrowWriter(root, children.toArray)
+  }
+
+  /** Allocates `vector` afresh and returns the writer that fills it. */
+  private[arrow] def allocateFieldWriter(
+      vector: FieldVector,
+      fixedWidthCapacity: Int): ArrowFieldWriter = {
+    vector match {
+      case fixedWidth: BaseFixedWidthVector =>
+        fixedWidth.allocateNew(fixedWidthCapacity)
+      case _ =>
+        vector.allocateNew()
+    }
+    createFieldWriter(vector)
   }
 
   private[sql] def createFieldWriter(vector: ValueVector): ArrowFieldWriter = {

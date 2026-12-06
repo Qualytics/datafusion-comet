@@ -310,8 +310,10 @@ object CometConf extends ShimCometConf {
   val COMET_CACHE_BINARY_ZERO_COPY_ENABLED: ConfigEntry[Boolean] =
     conf("spark.comet.convert.inMemoryCache.binaryZeroCopy.enabled")
       .category(CATEGORY_EXEC)
-      .doc("Retain the decoded payload of a single binary column from Spark's Arrow cache " +
-        "when converting the cached scan to Comet.")
+      .doc(
+        "Retain rather than copy the decoded buffers of flat columns (boolean, integer, " +
+          "floating-point, decimal, date, timestamp, string and binary) from Spark's Arrow " +
+          "cache when converting the cached scan to Comet. Columns of other types are copied.")
       .booleanConf
       .createWithDefault(false)
 

@@ -28,9 +28,9 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
 /**
  * Converts Spark column batches to Arrow for native consumers. Normally the reader copies and
  * coalesces values up to the configured batch size before a producer may reuse its input. For an
- * opted-in, single binary column from Spark's Arrow cache, it retains the decoded payload instead
- * and emits one source batch or slice at a time. Both paths honor input-file boundaries for
- * expressions that read [[InputFileBlockHolder]].
+ * opted-in scan of Spark's Arrow cache, it retains the decoded buffers of the flat columns
+ * instead, copies only the other columns, and emits one source batch or slice at a time. Both
+ * paths honor input-file boundaries for expressions that read [[InputFileBlockHolder]].
  */
 private[comet] class SparkColumnarArrowReader(
     allocator: BufferAllocator,
@@ -82,6 +82,42 @@ private[comet] class SparkColumnarArrowReader(
     }
   }
 
+  /**
+   * Loads the next `rows` rows of `current`, retaining the buffers of every column that
+   * [[SparkBinaryBufferBridge]] can share and copying the other columns. Returns false, with the
+   * root untouched, when no column can be shared.
+   */
+  private def loadRetained(rows: Int): Boolean = {
+    val root = getVectorSchemaRoot
+    val vectors = root.getFieldVectors
+    if (current.numCols() < vectors.size) {
+      return false
+    }
+    val retained = Array.tabulate(vectors.size) { i =>
+      SparkBinaryBufferBridge.borrowable(current.column(i), current.numRows(), vectors.get(i))
+    }
+    if (!retained.contains(true)) {
+      return false
+    }
+    var i = 0
+    while (i < retained.length) {
+      if (retained(i)) {
+        SparkBinaryBufferBridge.load(
+          current.column(i),
+          rowsConsumedInCurrent,
+          rows,
+          vectors.get(i))
+      } else {
+        val writer = ArrowWriter.allocateFieldWriter(vectors.get(i), rows)
+        writer.writeColumnSlice(current.column(i), rowsConsumedInCurrent, rows)
+        writer.finish()
+      }
+      i += 1
+    }
+    root.setRowCount(rows)
+    true
+  }
+
   override def loadNextBatch(): Boolean = {
     prepareLoadNextBatch()
 
@@ -103,11 +139,7 @@ private[comet] class SparkColumnarArrowReader(
     var conversionNs = 0L
     var startNs = System.nanoTime()
     val remaining = math.min(batchSize, current.numRows() - rowsConsumedInCurrent)
-    if (onZeroCopyBatch.isDefined && SparkBinaryBufferBridge.load(
-        current,
-        rowsConsumedInCurrent,
-        remaining,
-        getVectorSchemaRoot)) {
+    if (onZeroCopyBatch.isDefined && loadRetained(remaining)) {
       rowsConsumedInCurrent += remaining
       onConversionNs(System.nanoTime() - startNs)
       onZeroCopyBatch.get.apply()

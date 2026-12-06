@@ -35,7 +35,7 @@ import org.apache.spark.sql.execution.{RowToColumnarTransition, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.types.{BinaryType, CalendarIntervalType, DataType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import org.apache.comet.{CometConf, DataTypeSupport}
@@ -72,7 +72,7 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
     "numInputRows" -> SQLMetrics.createMetric(sparkContext, "number of input rows"),
     "zeroCopyBatches" -> SQLMetrics.createMetric(
       sparkContext,
-      "binary batches retaining Spark cache payloads"),
+      "batches retaining Spark cache buffers"),
     "numOutputBatches" -> SQLMetrics.createMetric(sparkContext, "number of output batches"),
     "conversionTime" -> SQLMetrics.createNanoTimingMetric(
       sparkContext,
@@ -105,9 +105,7 @@ case class CometSparkToColumnarExec(child: SparkPlan, batchSize: Option[Int] = N
         case _ => false
       }
       val zeroCopyBatches =
-        if (CometConf.COMET_CACHE_BINARY_ZERO_COPY_ENABLED.get(conf) &&
-          sparkSchema.fields.length == 1 && sparkSchema.fields.head.dataType == BinaryType &&
-          cacheScan(child)) {
+        if (CometConf.COMET_CACHE_BINARY_ZERO_COPY_ENABLED.get(conf) && cacheScan(child)) {
           Some(longMetric("zeroCopyBatches"))
         } else {
           None

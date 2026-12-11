@@ -524,6 +524,7 @@ mod tests {
 
     /// A range the file does not hold is an error, also when it is fetched with one it does.
     #[tokio::test]
+    #[allow(clippy::single_range_in_vec_init)]
     async fn ranges_outside_the_file_fail_without_a_read() {
         let (store, reader) = store("gs://bucket/x", &[("gs://bucket/f.parquet", b"0123456789")]);
         let location = Path::from("f.parquet");

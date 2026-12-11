@@ -384,6 +384,15 @@ class SparkBinaryBufferBridgeSuite extends AnyFunSuite with Matchers {
   }
 
   /** The capacities of `vector`'s buffers in the order the reader retains them. */
+  /** The bytes an Arrow root of `schema` holds before any row is written to it. */
+  private def emptyRootBytes(schema: StructType): Long =
+    Using.Manager { use =>
+      val allocator = use(new RootAllocator(Long.MaxValue))
+      val root = use(VectorSchemaRoot.create(Utils.toArrowSchema(schema, "UTC"), allocator))
+      root.setRowCount(0)
+      allocator.getAllocatedMemory
+    }.get
+
   private def bufferSizes(vector: FieldVector): Seq[Long] = {
     val offsets = vector match {
       case _: BaseVariableWidthVector => Seq(vector.getOffsetBuffer)
@@ -453,9 +462,10 @@ class SparkBinaryBufferBridgeSuite extends AnyFunSuite with Matchers {
       val spark = use(new RootAllocator(Long.MaxValue))
       val child = spark.newChildAllocator("spark-cache", 0, Long.MaxValue)
       val batch = sparkBatch(schema, rows(schema, 0 until 9), child)
-      // Room for the two flat columns before the array, and none to copy the array into.
+      // Room for the two flat columns before the array, and none to copy the array into. An
+      // empty vector can hold a buffer of its own, such as the first offset of a string.
       val before = sourceVectors(batch).take(2).flatMap(bufferSizes).sum
-      val target = new RootAllocator(before)
+      val target = new RootAllocator(before + emptyRootBytes(schema))
       var retained = 0
       try {
         val reader = new SparkColumnarArrowReader(
@@ -466,7 +476,7 @@ class SparkBinaryBufferBridgeSuite extends AnyFunSuite with Matchers {
           onZeroCopyBatch = Some(() => retained += 1))
         try {
           intercept[OutOfMemoryException](reader.loadNextBatch())
-          target.getAllocatedMemory shouldBe before
+          target.getAllocatedMemory shouldBe before + emptyRootBytes(StructType(schema.drop(2)))
         } finally {
           reader.close()
         }

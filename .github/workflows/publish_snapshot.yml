@@ -56,6 +56,8 @@ permissions:
 
 env:
   PROTOC_VERSION: 30.2
+  # Keep the JVM binding and both native libraries on the same build profile.
+  QUALYTICS_PROFILE: ${{ github.repository == 'Qualytics/datafusion-comet' && '-Pspark-4.3,java25-ffm' || '' }}
 
 jobs:
   changes:
@@ -152,7 +154,7 @@ jobs:
           restore-keys: |
             snapshot-cargo-${{ matrix.arch }}-
       - name: Build
-        run: make ${{ matrix.make_target }}
+        run: make ${{ matrix.make_target }} PROFILES="$QUALYTICS_PROFILE"
       - name: Check the library links against the release glibc baseline
         # The container's default shell is sh, not bash.
         shell: bash
@@ -185,8 +187,7 @@ jobs:
         uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
-          # Every variant is built with JDK 17, matching pr_build_linux.yml.
-          java-version: 17
+          java-version: ${{ env.QUALYTICS_PROFILE && '25' || '17' }}
       - name: Cache Maven dependencies
         uses: actions/cache@v6
         with:
@@ -242,6 +243,17 @@ jobs:
                 echo "$jar is missing $lib/libcomet.so"
                 return 1
               fi
+              if [[ -n "$QUALYTICS_PROFILE" ]]; then
+                unzip -p "$jar" "org/apache/comet/$lib/libcomet.so" > "$RUNNER_TEMP/libcomet.so"
+                readelf --dyn-syms --wide "$RUNNER_TEMP/libcomet.so" \
+                  | awk '$7 != "UND" {print $8}' > "$RUNNER_TEMP/exports"
+                grep -Fx comet_execute_plan_v1 "$RUNNER_TEMP/exports"
+                grep -Fx Java_org_apache_comet_BatchBinding_raiseError "$RUNNER_TEMP/exports"
+                if grep -E '^Java_org_apache_comet_(Native|BatchBinding)_executePlan$' "$RUNNER_TEMP/exports"; then
+                  echo "$lib still exports the JNI batch binding"
+                  return 1
+                fi
+              fi
             done
           }
 
@@ -254,8 +266,9 @@ jobs:
             "-Pspark-4.1"
             "-Pspark-4.2"
           )
-          if [[ "${GITHUB_REPOSITORY,,}" == "qualytics/datafusion-comet" ]]; then
-            variants=("-Pspark-4.3")
+          if [[ -n "$QUALYTICS_PROFILE" ]]; then
+            # Run Spotless separately on JDK 17. The bundled formatter uses older javac APIs.
+            variants=("$QUALYTICS_PROFILE -Dspotless.check.skip=true")
           fi
           # The native libraries live in spark/target/classes, so re-copy them
           # after each clean; the release script
@@ -281,7 +294,13 @@ jobs:
             fi
             check_native_libs "${built[0]}"
             cp "${built[0]}" jars/
-            if [[ "$profiles" == "-Pspark-4.3" ]]; then
+            if [[ -n "$QUALYTICS_PROFILE" ]]; then
+              javap -p -classpath "${built[0]}" org.apache.comet.Native org.apache.comet.BatchBinding > "$RUNNER_TEMP/bindings"
+              grep -F 'native void raiseError(long)' "$RUNNER_TEMP/bindings"
+              if grep -F ' executePlan(' "$RUNNER_TEMP/bindings"; then
+                echo "JAR still declares the JNI batch binding"
+                exit 1
+              fi
               jar_name=$(basename "${built[0]}")
               [[ "$jar_name" == "comet-spark-spark4.3_2.13-${version}.jar" ]]
               unzip -p "jars/$jar_name" comet-git-info.properties | grep -Fx "git.commit.id.full=$GITHUB_SHA"

@@ -36,6 +36,7 @@ under the License.
   <properties>
     <!-- The only published module: the parent pom skips deploying every module -->
     <maven.deploy.skip>false</maven.deploy.skip>
+    <batch.binding.src>jni</batch.binding.src>
   </properties>
 
   <dependencies>
@@ -289,28 +290,9 @@ under the License.
   <profiles>
     <profile>
       <id>java25-ffm</id>
-      <build>
-        <plugins>
-          <plugin>
-            <groupId>org.codehaus.mojo</groupId>
-            <artifactId>build-helper-maven-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>add-java25-ffm</id>
-                <phase>generate-sources</phase>
-                <goals>
-                  <goal>add-source</goal>
-                </goals>
-                <configuration>
-                  <sources>
-                    <source>src/main/java25</source>
-                  </sources>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
-        </plugins>
-      </build>
+      <properties>
+        <batch.binding.src>java25</batch.binding.src>
+      </properties>
     </profile>
     <profile>
       <!-- Only the contrib build needs the test-jar: contrib/delta-spark reuses CometTestBase
@@ -937,6 +919,8 @@ under the License.
             </goals>
             <configuration>
               <sources>
+                <!-- Select exactly one batch binding at compile time. -->
+                <source>src/main/${batch.binding.src}</source>
                 <source>src/main/${shims.majorVerSrc}</source>
                 <source>src/main/${shims.minorPlusVerSrc}</source>
                 <source>src/main/${shims.spark42PlusVerSrc}</source>

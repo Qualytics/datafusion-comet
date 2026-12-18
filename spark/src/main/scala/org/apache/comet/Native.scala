@@ -131,29 +131,6 @@ class Native extends NativeBase {
   @native def setRangeReader(plan: Long, scanPlanId: Int, reader: JvmRangeReader): Unit
 
   /**
-   * Execute a native query plan based on given input Arrow arrays.
-   *
-   * @param stage
-   *   the stage ID, for informational purposes
-   * @param partition
-   *   the partition ID, for informational purposes
-   * @param plan
-   *   the address to native query plan.
-   * @param arrayAddrs
-   *   the addresses of Arrow Array structures
-   * @param schemaAddrs
-   *   the addresses of Arrow Schema structures
-   * @return
-   *   the number of rows, if -1, it means end of the output.
-   */
-  @native def executePlan(
-      stage: Int,
-      partition: Int,
-      plan: Long,
-      arrayAddrs: Array[Long],
-      schemaAddrs: Array[Long]): Long
-
-  /**
    * Returns the partition offsets published by a finished native shuffle write.
    *
    * The writer knows every offset once its plan completes, so they are handed back in memory

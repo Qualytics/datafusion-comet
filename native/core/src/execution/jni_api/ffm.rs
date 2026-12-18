@@ -106,7 +106,7 @@ unsafe fn ffm_addresses<'a, T>(table: *const i64, count: usize) -> CometResult<&
 /// # Safety
 /// `plan` must still belong to the iterator that received -2 from `comet_execute_plan_v1`.
 #[no_mangle]
-pub unsafe extern "system" fn Java_org_apache_comet_FfmBatchBinding_raiseError(
+pub unsafe extern "system" fn Java_org_apache_comet_BatchBinding_raiseError(
     e: EnvUnowned,
     _class: JClass,
     plan: jlong,

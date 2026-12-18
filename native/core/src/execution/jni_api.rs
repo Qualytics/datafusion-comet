@@ -1589,14 +1589,13 @@ impl BatchProducer {
 #[cfg(feature = "ffm-execute-plan")]
 mod ffm;
 
-// Keep legacy --no-default-features builds on JNI unless they select the FFM replacement.
-#[cfg(any(feature = "jni-execute-plan", not(feature = "ffm-execute-plan")))]
+#[cfg(not(feature = "ffm-execute-plan"))]
 /// Accept serialized query plan and the addresses of Arrow Arrays from Spark,
 /// then execute the query. Return addresses of arrow vector.
 /// # Safety
 /// This function is inherently unsafe since it deals with raw pointers passed from JNI.
 #[no_mangle]
-pub unsafe extern "system" fn Java_org_apache_comet_Native_executePlan(
+pub unsafe extern "system" fn Java_org_apache_comet_BatchBinding_executePlan(
     e: EnvUnowned,
     _class: JClass,
     stage_id: jint,
@@ -1669,7 +1668,7 @@ type PublishMetrics<'a> = dyn FnMut(&ExecutionContext) -> CometResult<()> + 'a;
 /// Returns the plan's next output batch, or `None` once the plan has produced all of its output.
 /// The first call creates the plan's operators and starts its stream; a plan with no JVM input
 /// then runs on a Tokio task. Metrics are published through `publish_metrics` on the configured
-/// interval. Core of `Native.executePlan`; the JVM-fed scans call back into the JVM for their
+/// interval. Both batch bindings call this function. JVM-fed scans call back into the JVM for their
 /// input.
 fn execute_plan(
     exec_context: &mut ExecutionContext,

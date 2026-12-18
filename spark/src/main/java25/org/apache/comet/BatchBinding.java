@@ -33,7 +33,7 @@ import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
-final class FfmBatchBinding extends NativeBase implements BatchBinding {
+final class BatchBinding extends NativeBase implements AutoCloseable {
   // Resolve the same library loaded by NativeBase. A second copy cannot own this plan.
   private static final MethodHandle NEXT =
       Linker.nativeLinker()
@@ -51,7 +51,7 @@ final class FfmBatchBinding extends NativeBase implements BatchBinding {
 
   private static native void raiseError(long plan);
 
-  FfmBatchBinding(int columns) {
+  BatchBinding(int columns) {
     this.columns = columns;
     // Task completion can release the iterator on a different thread.
     arena = Arena.ofShared();
@@ -66,8 +66,7 @@ final class FfmBatchBinding extends NativeBase implements BatchBinding {
     }
   }
 
-  @Override
-  public long execute(int stage, int partition, long plan, ArrowArray[] data, ArrowSchema[] types) {
+  long execute(int stage, int partition, long plan, ArrowArray[] data, ArrowSchema[] types) {
     if (data.length != columns || types.length != columns) {
       throw new IllegalArgumentException("Mismatched Comet output columns");
     }

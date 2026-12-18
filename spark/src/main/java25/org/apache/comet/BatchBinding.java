@@ -49,9 +49,12 @@ final class BatchBinding extends NativeBase implements AutoCloseable {
   private final MemorySegment schemas;
   private final int columns;
 
-  private static native void raiseError(long plan);
+  private static void raiseError(long plan) {
+    FfmDowncalls.invoke(BatchBinding.class, "raiseError", plan);
+  }
 
   BatchBinding(int columns) {
+    FfmDowncalls.requireLoaded();
     this.columns = columns;
     // Task completion can release the iterator on a different thread.
     arena = Arena.ofShared();

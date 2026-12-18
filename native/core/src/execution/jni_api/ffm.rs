@@ -22,8 +22,8 @@ use super::{
     ExecutionContext, JVMClasses,
 };
 use crate::errors::{catch_native, try_unwrap_or_throw, CometError, CometResult};
+use crate::jvm_bridge::bindings::{objects::JClass, sys::jlong, EnvUnowned};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use jni::{objects::JClass, sys::jlong, EnvUnowned};
 
 /// Returns a row count, -1 at EOF, -2 for a plan error, or -3 for an invalid handle.
 ///
@@ -105,7 +105,12 @@ unsafe fn ffm_addresses<'a, T>(table: *const i64, count: usize) -> CometResult<&
 
 /// # Safety
 /// `plan` must still belong to the iterator that received -2 from `comet_execute_plan_v1`.
-#[no_mangle]
+#[cfg_attr(feature = "jni-api", no_mangle)]
+#[cfg_attr(
+    not(feature = "jni-api"),
+    export_name = "comet_BatchBinding_raiseError_v1"
+)]
+#[allow(non_snake_case)]
 pub unsafe extern "system" fn Java_org_apache_comet_BatchBinding_raiseError(
     e: EnvUnowned,
     _class: JClass,

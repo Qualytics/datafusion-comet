@@ -241,33 +241,45 @@ A [local execution](local-execution.md) query takes the same path through `Local
 `prepare_output`, and so with `move_to_spark`, and returns `-2` while none is ready yet, so that the task can check
 whether it was killed between pulls.
 
-### Java 25 batch binding
+### Java 25 bindings
 
-Each build selects one implementation of `BatchBinding`. The default Spark 4.3 profile uses JNI.
-The Qualytics snapshot workflow builds with `-Pspark-4.3,java25-ffm` and uses Java 25's
-Foreign Function and Memory API (FFM) for every batch request from `CometExecIterator`.
-This profile omits the JNI `executePlan` method and its native export. There is no runtime switch.
+The default build uses JNI. The Qualytics Spark 4.3 profile selects Java 25's Foreign
+Function and Memory API (FFM) for both directions of the Comet boundary at build time.
+Build the JAR and native library together. Replace the previous Comet JAR on both the
+driver and executors. A second copy earlier on the classpath can load the old bindings.
 
-`BatchBinding` resolves `comet_execute_plan_v1` in the library that created the plan.
-Each iterator reuses one table of Arrow struct addresses. Both builds use the same Rust
-execution and export code and the same JVM import and cleanup code.
+- `BatchBinding` calls `comet_execute_plan_v1` with a reusable table of Arrow addresses.
+  The plan owns a failed pull's error until the iterator raises it or closes the plan.
+- `FfmDowncalls` resolves the other entry points, including plan creation and release,
+  local execution, shuffle and UDFs. Each call gets an error slot and borrows its
+  object arguments. Rust retains separate handles for objects it needs after return.
+- `FfmCallbacks` registers a process-lived upcall stub with `comet_register_callbacks_v1`.
+  Rust workers use it for JVM access, including input, memory accounting and metrics.
+  Java owns the referenced objects. Rust releases temporary handles when a call ends
+  and transfers a returned object or exception to the caller.
+- `CometCData` implements Arrow C Data release and stream callbacks through FFM.
+  The Java class named `org.apache.arrow.c.jni.JniWrapper` preserves Arrow's binary
+  interface. This profile excludes Arrow's JNI loader and native libraries.
 
-Plan creation and release, JVM callbacks, Arrow Java import and local execution still use JNI.
-If a request fails, the plan owns the error until `BatchBinding.raiseError` passes it to the
-JVM exception handler or the plan closes. The iterator never retries a failed request.
+This profile excludes `libhdfs` because it calls JNI. A Parquet scan can use Hadoop
+range reads with `spark.hadoop.fs.comet.jvm.schemes=hdfs`. A scan that requires
+`libhdfs` falls back to Spark. Native writes can use the Hadoop stream. Spark and its
+other dependencies can still load their own JNI libraries.
 
-Run the driver and executors with JDK 25 and `--enable-native-access=ALL-UNNAMED`.
-Use the native library bundled with the JAR. Rebuild both parts when changing profiles.
-To test the Qualytics profile locally, run these commands from the repository root with JDK 25.
+Use a 64-bit JDK 25 and `--enable-native-access=ALL-UNNAMED` on the driver and executors.
+To test this profile from the repository root, run
 
 ```shell
 make core PROFILES=-Pspark-4.3,java25-ffm
 JAVA_TOOL_OPTIONS='--enable-native-access=ALL-UNNAMED' \
-  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true -Dtest=none \
-  -Dsuites='org.apache.comet.exec.CometRangeExecSuite boundaries,org.apache.spark.CometExecIteratorLifecycleSuite prefetched batch'
+  ./mvnw -Pspark-4.3,java25-ffm clean test -Dspotless.check.skip=true \
+  -Dtest=org.apache.comet.FfmCallbacksTest,org.apache.comet.FfmDowncallsTest \
+  -Dsurefire.failIfNoSpecifiedTests=false \
+  -Dsuites='org.apache.comet.vector.CometCDataSuite,org.apache.spark.CometExecIteratorLifecycleSuite'
 ```
 
-The bundled formatter uses compiler APIs that changed in JDK 25.
+The snapshot workflow checks the native dependency tree, the exported symbols and the
+packaged Java bindings. The bundled formatter uses compiler APIs that changed in JDK 25.
 Run `./mvnw -Pspark-4.3,java25-ffm spotless:check` with JDK 17.
 
 ### Array Offsets

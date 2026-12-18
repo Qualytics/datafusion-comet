@@ -17,11 +17,11 @@
 
 use std::fmt::{self, Debug, Formatter};
 
+use crate::bindings::objects::{Global, JLongArray, JMethodID, JObject, JValue};
+use crate::bindings::signature::{Primitive, ReturnType};
+use crate::bindings::Env;
 use crate::{check_exception, errors::CometError, JVMClasses};
 use datafusion::common::{DataFusionError, Result};
-use jni::objects::{Global, JLongArray, JMethodID, JObject, JValue};
-use jni::signature::{Primitive, ReturnType};
-use jni::Env;
 
 /// The length and modification time of a file, as its file system reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,15 +100,15 @@ impl JavaRangeReader {
         let status_method = env
             .get_method_id(
                 &class,
-                jni::jni_str!("status"),
-                jni::jni_sig!("(Ljava/lang/String;)[J"),
+                crate::bindings::jni_str!("status"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;)[J"),
             )
             .map_err(CometError::from)?;
         let read_method = env
             .get_method_id(
                 &class,
-                jni::jni_str!("read"),
-                jni::jni_sig!("(Ljava/lang/String;JJLjava/nio/ByteBuffer;)V"),
+                crate::bindings::jni_str!("read"),
+                crate::bindings::jni_sig!("(Ljava/lang/String;JJLjava/nio/ByteBuffer;)V"),
             )
             .map_err(CometError::from)?;
         Ok(Self {

@@ -155,6 +155,16 @@ jobs:
             snapshot-cargo-${{ matrix.arch }}-
       - name: Build
         run: make ${{ matrix.make_target }} PROFILES="$QUALYTICS_PROFILE"
+      - name: Verify Java 25 runtime dependencies
+        if: env.QUALYTICS_PROFILE != ''
+        working-directory: native
+        run: |
+          cargo tree --locked -p datafusion-comet --no-default-features --features java25-ffm \
+            --edges normal --prefix none > "$RUNNER_TEMP/deps"
+          if grep -E '^(jni|jni-sys|hdrs|hdfs-sys) v' "$RUNNER_TEMP/deps"; then
+            echo "The FFM profile still includes a JNI dependency"
+            exit 1
+          fi
       - name: Check the library links against the release glibc baseline
         # The container's default shell is sh, not bash.
         shell: bash
@@ -248,9 +258,12 @@ jobs:
                 readelf --dyn-syms --wide "$RUNNER_TEMP/libcomet.so" \
                   | awk '$7 != "UND" {print $8}' > "$RUNNER_TEMP/exports"
                 grep -Fx comet_execute_plan_v1 "$RUNNER_TEMP/exports"
-                grep -Fx Java_org_apache_comet_BatchBinding_raiseError "$RUNNER_TEMP/exports"
-                if grep -E '^Java_org_apache_comet_(Native|BatchBinding)_executePlan$' "$RUNNER_TEMP/exports"; then
-                  echo "$lib still exports the JNI batch binding"
+                grep -Fx comet_register_callbacks_v1 "$RUNNER_TEMP/exports"
+                grep -Fx comet_BatchBinding_raiseError_v1 "$RUNNER_TEMP/exports"
+                [[ $(grep -cE '^comet_.*_v1$' "$RUNNER_TEMP/exports") -eq 42 ]]
+                if grep -E '^(Java_|JNI_)' "$RUNNER_TEMP/exports" ||
+                    readelf -d "$RUNNER_TEMP/libcomet.so" | grep -E 'NEEDED.*lib(jvm|hdfs)' ; then
+                  echo "$lib still depends on JNI"
                   return 1
                 fi
               fi
@@ -260,6 +273,7 @@ jobs:
           # One build per published variant. Spark 3.5 is published for
           # Scala 2.12, which downstream benchmarks still use; 4.0, 4.1 and 4.2
           # default to Scala 2.13.
+          test_flags=(-DskipTests)
           variants=(
             "-Pspark-3.5 -Pscala-2.12"
             "-Pspark-4.0"
@@ -269,6 +283,12 @@ jobs:
           if [[ -n "$QUALYTICS_PROFILE" ]]; then
             # Run Spotless separately on JDK 17. The bundled formatter uses older javac APIs.
             variants=("$QUALYTICS_PROFILE -Dspotless.check.skip=true")
+            export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} --enable-native-access=ALL-UNNAMED"
+            test_flags=(
+              -Dtest=org.apache.comet.FfmCallbacksTest,org.apache.comet.FfmDowncallsTest
+              -Dsurefire.failIfNoSpecifiedTests=false
+              -Dsuites=org.apache.comet.vector.CometCDataSuite,org.apache.spark.CometExecIteratorLifecycleSuite
+            )
           fi
           # The native libraries live in spark/target/classes, so re-copy them
           # after each clean; the release script
@@ -285,7 +305,7 @@ jobs:
             # $profiles is a space-separated list of -P flags, so it must
             # word-split.
             # shellcheck disable=SC2086
-            ./mvnw -B package -DskipTests $profiles
+            ./mvnw -B package "${test_flags[@]}" $profiles
             # Only the shaded plugin jar, not the sources or unshaded jars.
             built=(spark/target/comet-spark-spark*_*-"$version".jar)
             if [ "${#built[@]}" -ne 1 ] || [ ! -f "${built[0]}" ]; then
@@ -295,10 +315,16 @@ jobs:
             check_native_libs "${built[0]}"
             cp "${built[0]}" jars/
             if [[ -n "$QUALYTICS_PROFILE" ]]; then
-              javap -p -classpath "${built[0]}" org.apache.comet.Native org.apache.comet.BatchBinding > "$RUNNER_TEMP/bindings"
-              grep -F 'native void raiseError(long)' "$RUNNER_TEMP/bindings"
-              if grep -F ' executePlan(' "$RUNNER_TEMP/bindings"; then
-                echo "JAR still declares the JNI batch binding"
+              for suite in FfmCallbacksTest FfmDowncallsTest vector.CometCDataSuite; do
+                test -s "spark/target/surefire-reports/TEST-org.apache.comet.$suite.xml"
+              done
+              javap -p -classpath "${built[0]}" \
+                org.apache.comet.{Native,NativeBase,NativeLoader,BatchBinding,FfmCallbacks,FfmDowncalls} \
+                org.apache.comet.local.NativeLocal org.apache.comet.udf.CometNativeUdfBridge \
+                org.apache.arrow.c.{CometCData,jni.JniWrapper} > "$RUNNER_TEMP/bindings"
+              if grep -E '[[:blank:]]native[[:blank:]]' "$RUNNER_TEMP/bindings" ||
+                  unzip -Z1 "${built[0]}" | grep -E '(^arrow_cdata_jni/|/JniLoader[.]class$)' ; then
+                echo "The Java 25 JAR contains a JNI binding"
                 exit 1
               fi
               jar_name=$(basename "${built[0]}")

@@ -167,16 +167,20 @@ class CometRangeExecSuite extends CometTestBase {
       if (random.nextBoolean()) n else -n
     }
 
-    for (_ <- 1 to 10) {
+    for (trial <- 1 to 10) {
       val start = randomBound()
       val end = randomBound()
       val numSteps = (math.abs(random.nextLong()) % maxNumSteps) + 1
       val stepAbs = (math.abs(end - start) / numSteps) + 1
       val step = if (start < end) stepAbs else -stepAbs
-      val partitions = random.nextInt(20) + 1
+      val partitions = if (trial == 1) 1 else random.nextInt(20) + 1
 
       withClue(s"seed = $seed start = $start end = $end step = $step partitions = $partitions") {
-        checkCometRange(spark.range(start, end, step, partitions).agg(count("id"), sum("id")))
+        // Spark 4.3 can combine the two aggregates into an unsupported Complete aggregate
+        // on one partition. Keep both stages so this test still requires a fully native plan.
+        withSQLConf("spark.sql.execution.combineAdjacentAggregation" -> "false") {
+          checkCometRange(spark.range(start, end, step, partitions).agg(count("id"), sum("id")))
+        }
       }
     }
   }

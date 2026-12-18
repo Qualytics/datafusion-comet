@@ -1599,11 +1599,10 @@ object CometScanRule extends Logging {
    * can't drift from object_store's actual support. Shared by the Parquet V1 and Text V2 gates;
    * `scanName` starts each reason.
    *
-   * Schemes routed through libhdfs (`hdfs` by default) skip the object_store probe. The shared
-   * multi-store check declines them if this build lacks libhdfs. A scheme listed only through
-   * reader options is declined by NativeConfig.resolveScanLibhdfsSchemes. `sessionLibhdfsSchemes`
-   * is the session's libhdfs list, and `hadoopConf` is the session's conf with the scan's reader
-   * options.
+   * EXCEPT schemes native routes through libhdfs (`hdfs` by default). A scheme the reader options
+   * add to that list is declined; see NativeConfig.resolveScanLibhdfsSchemes.
+   * `sessionLibhdfsSchemes` is the session's libhdfs list, and `hadoopConf` is the session's conf
+   * with the scan's reader options.
    *
    * AND schemes in `jvmSchemes`, which the native Parquet scan reads through Hadoop's FileSystem
    * API (`fs.comet.jvm.schemes`). They are admitted before every native check here: no native

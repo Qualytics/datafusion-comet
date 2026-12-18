@@ -161,8 +161,10 @@ jobs:
         run: |
           cargo tree --locked -p datafusion-comet --no-default-features --features java25-ffm \
             --edges normal --prefix none > "$RUNNER_TEMP/deps"
-          if grep -E '^(jni|jni-sys|hdrs|hdfs-sys) v' "$RUNNER_TEMP/deps"; then
-            echo "The FFM profile still includes a JNI dependency"
+          # Comet uses FFM. Hadoop retains its own internal JNI dependency.
+          grep -E '^hdfs-sys v' "$RUNNER_TEMP/deps" > /dev/null
+          if grep -E '^(jni|jni-sys) v' "$RUNNER_TEMP/deps"; then
+            echo "The FFM profile includes the Rust JNI bridge"
             exit 1
           fi
       - name: Check the library links against the release glibc baseline
@@ -261,9 +263,8 @@ jobs:
                 grep -Fx comet_register_callbacks_v1 "$RUNNER_TEMP/exports"
                 grep -Fx comet_BatchBinding_raiseError_v1 "$RUNNER_TEMP/exports"
                 [[ $(grep -cE '^comet_.*_v1$' "$RUNNER_TEMP/exports") -eq 42 ]]
-                if grep -E '^(Java_|JNI_)' "$RUNNER_TEMP/exports" ||
-                    readelf -d "$RUNNER_TEMP/libcomet.so" | grep -E 'NEEDED.*lib(jvm|hdfs)' ; then
-                  echo "$lib still depends on JNI"
+                if grep -E '^(Java_|JNI_)' "$RUNNER_TEMP/exports"; then
+                  echo "$lib exports Comet JNI entry points"
                   return 1
                 fi
               fi

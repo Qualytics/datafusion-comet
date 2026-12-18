@@ -78,15 +78,9 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
     super.afterAll()
   }
 
-  private lazy val hasLibhdfs = isFeatureEnabled("hdfs-opendal")
-
-  // Exercise per-store packing on both builds. Only Parquet supports the JVM reader.
-  private lazy val nativeScan = {
-    val conf = Seq(
-      CometConf.COMET_NATIVE_SCAN_ENABLED.key -> "true",
-      CometConf.COMET_EXEC_ENABLED.key -> "true")
-    if (hasLibhdfs) conf else conf :+ (CometConf.COMET_JVM_SCHEMES_KEY -> "hdfs")
-  }
+  private val nativeScan = Seq(
+    CometConf.COMET_NATIVE_SCAN_ENABLED.key -> "true",
+    CometConf.COMET_EXEC_ENABLED.key -> "true")
 
   private val nativeCsv =
     Seq(CometConf.COMET_CSV_V2_NATIVE_ENABLED.key -> "true", SQLConf.USE_V1_SOURCE_LIST.key -> "")
@@ -108,11 +102,6 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
 
   private def hdfs(nameNode: String, name: String): String =
     s"hdfs://$nameNode${rootDir.getAbsolutePath}/$name"
-
-  private def csvStore(authority: String, name: String): String = {
-    val scheme = if (hasLibhdfs) "hdfs" else "s3a"
-    s"$scheme://$authority${rootDir.getAbsolutePath}/$name"
-  }
 
   private def bucket(scheme: String, name: String): String =
     s"$scheme://bucket${rootDir.getAbsolutePath}/$name"
@@ -157,9 +146,7 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
         .write
         .mode(SaveMode.Overwrite)
         .format(format)
-        // The fake S3A filesystem mirrors local paths. Write locally so Hadoop cannot try
-        // to use its real S3A committer when setting up these fixtures.
-        .save(if (path.startsWith("s3a:")) new URI(path).getPath else path)
+        .save(path)
     }
 
   /** CSV files of 120, 15 and 10 bytes at `first`, `second` and `third`. */
@@ -227,27 +214,9 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
     }
   }
 
-  test("csv scans respect the native libhdfs feature") {
-    val path = hdfs("nn1", "csv-hdfs")
-    writeIds(path, 0, "csv")
-    withSQLConf(nativeCsv ++ onePartition: _*) {
-      def df = spark.read.schema(idSchema).csv(path)
-      if (hasLibhdfs) {
-        val scans = collect(df.queryExecution.executedPlan) { case s: CometCsvNativeScanExec =>
-          s
-        }
-        assert(scans.size == 1)
-      } else {
-        checkSparkAnswerAndFallbackReason(df, "requires libhdfs")
-      }
-    }
-  }
-
-  test("csv scan over two authorities splits partitions that mix authorities") {
-    val (a, b, c) = (
-      csvStore("nn1", "csv-two-nn-a"),
-      csvStore("nn2", "csv-two-nn-b"),
-      csvStore("nn1", "csv-two-nn-c"))
+  test("csv scan over two name nodes splits partitions that mix name nodes") {
+    val (a, b, c) =
+      (hdfs("nn1", "csv-two-nn-a"), hdfs("nn2", "csv-two-nn-b"), hdfs("nn1", "csv-two-nn-c"))
     writeMixedLayout(a, b, c)
     withSQLConf(nativeCsv ++ twoPartitionsOneMixed: _*) {
       val sparkFiles = sparkLayout(spark.read.schema(idSchema).csv(a, b, c))
@@ -266,8 +235,8 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
     }
   }
 
-  test("global aggregate over a csv scan Spark plans as one partition across stores") {
-    val (a, b) = (csvStore("nn1", "csv-agg-a"), csvStore("nn2", "csv-agg-b"))
+  test("global aggregate over a csv scan Spark plans as one partition across name nodes") {
+    val (a, b) = (hdfs("nn1", "csv-agg-a"), hdfs("nn2", "csv-agg-b"))
     writeIds(a, 0, "csv")
     writeIds(b, 10, "csv")
     def query: DataFrame = spark.read.schema(idSchema).csv(a, b).groupBy().count()
@@ -292,8 +261,8 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
     }
   }
 
-  test("csv scan over local and remote files reads each store's files in their own partitions") {
-    val (a, b, c) = (local("csv-mixed-a"), csvStore("nn2", "csv-mixed-b"), local("csv-mixed-c"))
+  test("csv scan over local and hdfs files reads each store's files in their own partitions") {
+    val (a, b, c) = (local("csv-mixed-a"), hdfs("nn2", "csv-mixed-b"), local("csv-mixed-c"))
     writeMixedLayout(a, b, c)
     withSQLConf(nativeCsv ++ twoPartitionsOneMixed :+ forwardedMarker: _*) {
       val sparkFiles = sparkLayout(spark.read.schema(idSchema).csv(a, b, c))
@@ -306,7 +275,7 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
       val partitions = csvScan.getFilePartitionsList.asScala.toSeq
         .map(_.getPartitionedFileList.asScala.map(_.getFilePath).toSeq)
       assert(partitions.forall(_.map(storeKey).distinct.size == 1), s"Comet's: $partitions")
-      assert(partitions.flatten.map(storeKey).distinct.sorted == Seq("file://", storeKey(b)))
+      assert(partitions.flatten.map(storeKey).distinct.sorted == Seq("file://", "hdfs://nn2"))
       // Spark's mixed partition becomes two.
       assert(partitions.size == sparkFiles.size + 1, s"Comet's: $partitions")
       assert(scans.head.outputPartitioning.numPartitions == partitions.size)
@@ -335,16 +304,11 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
       val sparkFiles = sparkLayout(df)
       assert(sparkFiles.exists(_.map(store).distinct.size > 1), s"Spark's: $sparkFiles")
       val reasons = new ExtendedExplainInfo().getFallbackReasons(df.queryExecution.executedPlan)
-      if (hasLibhdfs) {
-        assert(ruleClaims(df).size == 1, s"fallback reasons: $reasons")
-        val files = nativeParquetScan(df).perPartitionFilePaths.toSeq
-        assert(files.forall(_.map(store).distinct.size == 1), s"Comet's: $files")
-        val stores = files.flatten.map(store).distinct.sorted
-        assert(stores == Seq("blob://bucket (libhdfs)", "s3://bucket"), s"Comet's: $files")
-      } else {
-        assert(ruleClaims(df).isEmpty)
-        assert(reasons.exists(_.contains("requires libhdfs")), reasons)
-      }
+      assert(ruleClaims(df).size == 1, s"fallback reasons: $reasons")
+      val files = nativeParquetScan(df).perPartitionFilePaths.toSeq
+      assert(files.forall(_.map(store).distinct.size == 1), s"Comet's: $files")
+      val stores = files.flatten.map(store).distinct.sorted
+      assert(stores == Seq("blob://bucket (libhdfs)", "s3://bucket"), s"Comet's: $files")
     }
   }
 
@@ -360,13 +324,6 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
         writeIds(partitionB, 10)
         sql("ALTER TABLE mixed_family ADD PARTITION (p = 'b')")
         sql(s"ALTER TABLE mixed_family PARTITION (p = 'b') SET LOCATION '$partitionB'")
-      }
-      if (!hasLibhdfs) {
-        // A local root is claimable, but the selected partition needs the missing library.
-        withSQLConf(nativeScan.filterNot(_._1 == CometConf.COMET_JVM_SCHEMES_KEY): _*) {
-          assert(ruleClaims(spark.table("mixed_family")).size == 1)
-          checkSparkAnswerAndFallbackReason(spark.table("mixed_family"), "requires libhdfs")
-        }
       }
       withSQLConf(nativeScan ++ onePartition :+ forwardedMarker: _*) {
         val df = spark.table("mixed_family")
@@ -395,9 +352,8 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
         sql(s"""ALTER TABLE bucketed_nn PARTITION (p = 'b')
                |SET LOCATION '${hdfs("nn2", "bucketed_nn_b")}/p=b'""".stripMargin)
       }
-      val backend = if (hasLibhdfs) "libhdfs" else "JVM"
       val reason = "Native Parquet scan of a bucketed table reads paths in object stores " +
-        s"hdfs://nn1 ($backend), hdfs://nn2 ($backend), but reads each table bucket through " +
+        "hdfs://nn1 (libhdfs), hdfs://nn2 (libhdfs), but reads each table bucket through " +
         "one store"
       withSQLConf(nativeScan :+ (SQLConf.AUTO_BUCKETED_SCAN_ENABLED.key -> "false"): _*) {
         // The partition filter makes the partition locations the scan's root paths, so the
@@ -472,7 +428,7 @@ class CometMultiStoreScanSuite extends CometTestBase with AdaptiveSparkPlanHelpe
         twoContainers)
       writeIds(hdfs("nn1", "abfs-nn"), 0)
       checkSparkAnswerAndFallbackReason(
-        spark.read.parquet(abfss("data", "accta", "abfs-a"), local("abfs-b")),
+        spark.read.parquet(abfss("data", "accta", "abfs-a"), hdfs("nn1", "abfs-nn")),
         "Native scan does not support a scan that mixes ABFS and other file systems")
       // Two name nodes in the same session are still packed per store and read natively.
       writeIds(hdfs("nn2", "abfs-nn-b"), 10)

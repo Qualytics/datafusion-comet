@@ -38,7 +38,6 @@ import org.apache.spark.util.collection._
 
 import com.google.common.base.Objects
 
-import org.apache.comet.objectstore.NativeConfig
 import org.apache.comet.parquet.CometParquetUtils
 import org.apache.comet.serde.OperatorOuterClass.Operator
 import org.apache.comet.serde.QueryPlanSerde.exprToProto
@@ -214,8 +213,7 @@ case class CometNativeScanExec(
     }
 
     // Get file partitions from CometScanExec (handles bucketing, etc.)
-    val filePartitions = scan.getFilePartitions(Some(
-      NativeConfig.plannedJvmSchemes(nativeOp.getNativeScan.getCommon.getObjectStoreOptionsMap)))
+    val filePartitions = scan.getFilePartitions()
 
     // Serialize each partition's files
     import org.apache.comet.serde.operator.partition2Proto
@@ -247,34 +245,16 @@ case class CometNativeScanExec(
 
   def perPartitionFilePaths: Array[Seq[String]] = serializedPartitionData._3
 
-  /**
-   * The Hadoop configuration of this scan, broadcast for its tasks and keyed by the scan
-   * operator's `plan_id`, when the scan has a file whose scheme is listed in
-   * `fs.comet.jvm.schemes`; None otherwise. Native reads such a file through a `JvmRangeReader`
-   * that each task builds from this configuration, as Spark's own Parquet reader builds its
-   * FileSystem from a broadcast one. It is the session's configuration with the relation's
-   * options, which the object store options in the plan are derived from but do not carry in
-   * full.
-   *
-   * The list is the one the plan was built with, which native reads from the plan's object store
-   * options too, not the session's when the scan executes: the two sides must agree on which
-   * files are read through the JVM.
-   */
-  @transient lazy val rangeReaderConf: Option[(Int, Broadcast[SerializableConfiguration])] = {
-    val hadoopConf = relation.sparkSession.sessionState
-      .newHadoopConfWithOptions(relation.options)
-    val jvmSchemes =
-      NativeConfig.plannedJvmSchemes(nativeOp.getNativeScan.getCommon.getObjectStoreOptionsMap)
-    val readsThroughJvm = jvmSchemes.nonEmpty && perPartitionFilePaths.exists(
-      _.exists(path => NativeConfig.schemeOfPath(path).exists(jvmSchemes.contains)))
-    if (readsThroughJvm) {
+  /** By plan id, the configuration each task reads with when this scan reads through the JVM. */
+  @transient lazy val rangeReaderConf: Option[(Int, Broadcast[SerializableConfiguration])] =
+    if (nativeOp.getNativeScan.getCommon.getReadThroughJvm) {
+      val session = relation.sparkSession
+      val conf = session.sessionState.newHadoopConfWithOptions(relation.options)
       Some(
-        nativeOp.getPlanId -> relation.sparkSession.sparkContext
-          .broadcast(new SerializableConfiguration(hadoopConf)))
+        nativeOp.getPlanId -> session.sparkContext.broadcast(new SerializableConfiguration(conf)))
     } else {
       None
     }
-  }
 
   override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val nativeMetrics = CometMetricNode.fromCometPlan(this)

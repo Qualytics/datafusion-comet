@@ -253,17 +253,11 @@ case class CometScanExec(
    * Get the file partitions for this scan without instantiating readers or RDD. This is useful
    * for native scans that only need partition metadata.
    */
-  def getFilePartitions(plannedJvmSchemes: Option[Set[String]] = None): Seq[FilePartition] = {
-    // `plannedJvmSchemes` is the `fs.comet.jvm.schemes` list the native plan was built with, when
-    // there is one. Files are packed per store with it rather than with the session's list at
-    // this moment, so the packing agrees with how native routes each file.
+  def getFilePartitions(): Seq[FilePartition] = {
     val filePartitions = if (bucketedScan) {
       createFilePartitionsForBucketedScan(relation.bucketSpec.get, dynamicallySelectedPartitions)
     } else {
-      createFilePartitionsForNonBucketedScan(
-        dynamicallySelectedPartitions,
-        relation,
-        plannedJvmSchemes)
+      createFilePartitionsForNonBucketedScan(dynamicallySelectedPartitions, relation)
     }
     sendDriverMetrics()
     filePartitions
@@ -334,8 +328,7 @@ case class CometScanExec(
    */
   private def createFilePartitionsForNonBucketedScan(
       selectedPartitions: Array[PartitionDirectory],
-      fsRelation: HadoopFsRelation,
-      plannedJvmSchemes: Option[Set[String]]): Seq[FilePartition] = {
+      fsRelation: HadoopFsRelation): Seq[FilePartition] = {
     // FilePartition.maxSplitBytes and FilePartition.getFilePartitions both take a Seq and only
     // read from it, so the partition array is converted once here and splitFiles below is built
     // as a Seq.
@@ -389,12 +382,9 @@ case class CometScanExec(
     val hadoopConf = relation.sparkSession.sessionState.newHadoopConfWithOptions(relation.options)
     val s3CompliantSchemes = NativeConfig.resolveS3CompliantSchemes(hadoopConf)
     val libhdfsSchemes = NativeConfig.resolveLibhdfsSchemes(hadoopConf)
-    val jvmSchemes = plannedJvmSchemes.getOrElse(NativeConfig.resolveJvmSchemes(hadoopConf))
     CometScanUtils.packFilesPerStore(
       splitFiles,
-      file =>
-        NativeConfig
-          .objectStoreKey(file.pathUri, s3CompliantSchemes, libhdfsSchemes, jvmSchemes)) {
+      file => NativeConfig.objectStoreKey(file.pathUri, s3CompliantSchemes, libhdfsSchemes)) {
       files => FilePartition.getFilePartitions(relation.sparkSession, files, maxSplitBytes)
     }
   }

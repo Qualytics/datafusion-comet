@@ -194,6 +194,8 @@ message NativeScanCommon {
   // DataSourceUtils.getRebaseSpec does. Empty is read as EXCEPTION.
   string datetime_rebase_mode_in_read = 20;
   string int96_rebase_mode_in_read = 21;
+  // The task registers a JVM range reader for this scan, which reads every file through it.
+  bool read_through_jvm = 22;
 }
 
 message NativeScan {

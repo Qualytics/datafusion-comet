@@ -161,30 +161,24 @@ object NativeConfig {
     if (StringUtils.isBlank(raw)) Set("hdfs") else parseSchemeSet(raw)
   }
 
-  /**
-   * The schemes whose Parquet files the native scan reads through Hadoop's FileSystem API: the
-   * `fs.comet.jvm.schemes` list, as native `is_jvm_scheme` decides. Unset or blank lists none.
-   * Unlike a libhdfs scheme, a reader option can list one, because the JVM reader gets the scan's
-   * own configuration.
-   */
+  /** The schemes the native Parquet scan reads through Hadoop's FileSystem API. */
   def resolveJvmSchemes(hadoopConf: Configuration): Set[String] =
     parseSchemeSet(hadoopConf.get(COMET_JVM_SCHEMES_KEY))
 
   /**
-   * The schemes a planned scan reads through the JVM: the list its plan carries in its object
-   * store options, which is the one native reads.
+   * Whether a native Parquet scan of `uris` reads through the JVM, or the reason it cannot: such
+   * a scan reads every file through one reader, so its files must share a scheme and authority.
    */
-  def plannedJvmSchemes(objectStoreOptions: java.util.Map[String, String]): Set[String] =
-    parseSchemeSet(objectStoreOptions.get(COMET_JVM_SCHEMES_KEY))
-
-  /** The scheme of a file path as Spark renders it (`scheme:/path` or `scheme://authority/`). */
-  def schemeOfPath(path: String): Option[String] = {
-    val colon = path.indexOf(':')
-    val slash = path.indexOf('/')
-    if (colon > 0 && (slash < 0 || colon < slash)) {
-      Some(path.substring(0, colon).toLowerCase(Locale.ROOT))
-    } else {
-      None
+  def readsThroughJvm(hadoopConf: Configuration, uris: Iterable[URI]): Either[String, Boolean] = {
+    val schemes = resolveJvmSchemes(hadoopConf)
+    if (schemes.isEmpty) return Right(false)
+    val stores = uris.map(uri => (lowerScheme(uri), Option(uri.getRawAuthority))).toSet
+    if (!stores.exists(_._1.exists(schemes.contains))) Right(false)
+    else if (stores.size == 1) Right(true)
+    else {
+      Left(
+        "Native Parquet scan reads one scheme and authority through " +
+          s"$COMET_JVM_SCHEMES_KEY, but its files are in ${stores.size}")
     }
   }
 
@@ -225,15 +219,8 @@ object NativeConfig {
    * Native planning tells stores apart by both, since `s3` routed through libhdfs and native
    * `s3a` share a key.
    */
-  case class ObjectStoreKey(
-      key: String,
-      isLibhdfs: Boolean,
-      isJvm: Boolean = false,
-      // The authority as written of a store read through the JVM, password included: two such
-      // stores that differ only in password are different stores, though `key` shows them alike.
-      private val jvmAuthority: Option[String] = None) {
-    override def toString: String =
-      if (isJvm) s"$key (JVM)" else if (isLibhdfs) s"$key (libhdfs)" else key
+  case class ObjectStoreKey(key: String, isLibhdfs: Boolean) {
+    override def toString: String = if (isLibhdfs) s"$key (libhdfs)" else key
   }
 
   /**
@@ -244,31 +231,16 @@ object NativeConfig {
    * a path without a scheme is local. The one divergence is a default port of a special scheme
    * (`https://host:443`), which native drops; that only splits files across more partitions.
    * Files with different keys cannot share a native partition.
-   *
-   * A scheme in `jvmSchemes`, which only the native Parquet scan passes, is read through the JVM:
-   * it is decided first, on the scheme as written, and keeps its spelling like a libhdfs scheme.
-   * Hadoop reads the whole authority, so the key of such a scheme keeps the user info (the
-   * container of `wasbs://container@account/`). The key is shown in messages, so its text leaves
-   * a password out, but two authorities that differ only in password are still different keys, as
-   * they are for native.
    */
   def objectStoreKey(
       uri: URI,
       s3CompliantSchemes: Set[String],
-      libhdfsSchemes: Set[String],
-      jvmSchemes: Set[String] = Set.empty): ObjectStoreKey = {
+      libhdfsSchemes: Set[String]): ObjectStoreKey = {
     val scheme = lowerScheme(uri).getOrElse("file")
+    val isLibhdfs = libhdfsSchemes.contains(scheme)
     val authority =
       if (scheme == "abfs" || scheme == "abfss") authorityWithoutPassword(uri)
       else hostAndPort(uri)
-    if (jvmSchemes.contains(scheme)) {
-      return ObjectStoreKey(
-        s"$scheme://${authorityWithoutPassword(uri)}",
-        isLibhdfs = false,
-        isJvm = true,
-        jvmAuthority = Some(Option(uri.getRawAuthority).getOrElse("")))
-    }
-    val isLibhdfs = libhdfsSchemes.contains(scheme)
     val isS3Alias = !isLibhdfs &&
       (scheme == "s3a" ||
         (s3CompliantSchemes.contains(scheme) && !urlSpecialSchemes.contains(scheme)))
@@ -472,21 +444,10 @@ object NativeConfig {
    * declined, and one that stays in a single container forwards the resolution of its first file.
    * A resolution the native store cannot use (see [[AbfsAuthResolver.nativeFallbackReason]])
    * declines the scan too, so that Spark reads it instead of every task failing.
-   *
-   * Files of a scheme in `jvmSchemes`, which only the native Parquet scan passes, are read
-   * through the JVM. They are set aside before anything else: they forward no storage options or
-   * credentials, only the list itself, and no native check applies to them. An ABFS account whose
-   * authentication the native store cannot use is therefore read when `abfs` is listed.
    */
   def extractScanObjectStoreOptions(
       hadoopConf: Configuration,
-      uris: Iterable[URI],
-      jvmSchemes: Set[String] = Set.empty): Either[String, Map[String, String]] = {
-    if (jvmSchemes.nonEmpty) {
-      val nativeUris = uris.view.filterNot(uri => lowerScheme(uri).exists(jvmSchemes.contains))
-      return extractScanObjectStoreOptions(hadoopConf, nativeUris).map(
-        _ + (COMET_JVM_SCHEMES_KEY -> hadoopConf.get(COMET_JVM_SCHEMES_KEY)))
-    }
+      uris: Iterable[URI]): Either[String, Map[String, String]] = {
     val iter = uris.iterator
     if (!iter.hasNext) {
       return Right(Map.empty)

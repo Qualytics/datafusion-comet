@@ -245,18 +245,17 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
       childOp: OperatorOuterClass.Operator*): Option[OperatorOuterClass.Operator] = {
     val hadoopConf =
       scan.relation.sparkSession.sessionState.newHadoopConfWithOptions(scan.relation.options)
-    // Schemes this scan reads through Hadoop's FileSystem API. They are set aside before the
-    // native store checks below, which do not apply to them.
-    val jvmSchemes = NativeConfig.resolveJvmSchemes(hadoopConf)
     // The root paths can miss a file, e.g. a catalog partition located outside the table, so
     // check the listed files. The static partitions are a superset of what DPP keeps.
-    val multiStoreReason = CometScanUtils.multiStoreFallbackReason(
-      "Native Parquet scan",
-      scan.selectedPartitions.view.flatMap(_.files.view.map(_.getPath.toUri)),
-      NativeConfig.resolveS3CompliantSchemes(hadoopConf),
-      NativeConfig.resolveLibhdfsSchemes(hadoopConf),
-      scan.bucketedScan,
-      jvmSchemes)
+    val fileUris = scan.selectedPartitions.view.flatMap(_.files).map(_.getPath.toUri)
+    val throughJvm = NativeConfig.readsThroughJvm(hadoopConf, fileUris)
+    val multiStoreReason = throughJvm.left.toOption.orElse(
+      CometScanUtils.multiStoreFallbackReason(
+        "Native Parquet scan",
+        fileUris,
+        NativeConfig.resolveS3CompliantSchemes(hadoopConf),
+        NativeConfig.resolveLibhdfsSchemes(hadoopConf),
+        scan.bucketedScan))
     if (multiStoreReason.nonEmpty) {
       // CometExecRule falls back to the wrapped scan, so tag it too for the explain output.
       withFallbackReason(scan, multiStoreReason.get)
@@ -268,9 +267,10 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
     // resolution cannot serve. Use selectedPartitions (static) instead of getFilePartitions()
     // because at planning time DPP subqueries haven't been resolved yet. Object store options
     // don't depend on DPP.
-    val fileUris = scan.selectedPartitions.view.flatMap(_.files).map(_.getPath.toUri)
+    val readThroughJvm = throughJvm.contains(true)
     val objectStoreOptions =
-      NativeConfig.extractScanObjectStoreOptions(hadoopConf, fileUris, jvmSchemes) match {
+      (if (readThroughJvm) Right(Map.empty[String, String])
+       else NativeConfig.extractScanObjectStoreOptions(hadoopConf, fileUris)) match {
         case Right(options) => options
         case Left(reason) =>
           // CometExecRule falls back to the wrapped Spark scan, so it carries the reason too.
@@ -301,7 +301,7 @@ object CometNativeScan extends CometOperatorSerde[CometScanExec] with CometTypeS
         builder.clearChildren()
         val nativeScanBuilder = OperatorOuterClass.NativeScan.newBuilder()
         // Set common data in NativeScan (file_partition will be populated at execution time)
-        nativeScanBuilder.setCommon(commonBuilder.build())
+        nativeScanBuilder.setCommon(commonBuilder.setReadThroughJvm(readThroughJvm).build())
         Some(builder.setNativeScan(nativeScanBuilder).build())
       case None =>
         if (scan.output.forall(attr => serializeDataType(attr.dataType).isDefined)) {

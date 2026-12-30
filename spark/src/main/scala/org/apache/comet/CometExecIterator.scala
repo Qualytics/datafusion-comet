@@ -30,7 +30,6 @@ import scala.util.control.NonFatal
 import org.apache.arrow.c.ArrowArrayStream
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.security.UserGroupInformation
 import org.apache.spark._
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
@@ -87,9 +86,8 @@ import org.apache.comet.vector.NativeUtil
  *   The Spark types of the plan's output columns, if the caller knows them. Used only to check
  *   timestamp labels under `spark.comet.testing.strictTimestampLabels.enabled`.
  * @param rangeReaderConfs
- *   The Hadoop configuration of each Parquet scan of the plan that reads a scheme listed in
- *   `fs.comet.jvm.schemes`, by the `plan_id` of the scan's operator. Each such scan fetches its
- *   bytes through a [[JvmRangeReader]] built from its configuration and this task's user.
+ *   By the `plan_id` of its operator, the Hadoop configuration of each Parquet scan that reads
+ *   through a [[JvmRangeReader]].
  */
 class CometExecIterator(
     val id: Long,
@@ -122,19 +120,11 @@ class CometExecIterator(
   private val taskMemory = CometExecIterator.taskMemory(TaskContext.get(), id)
   private val cometTaskMemoryManager = taskMemory.manager
 
-  // Built here, on the task's thread: native reads run on threads that carry neither the task's
-  // user nor its class loader, so the readers capture both now. A broadcast configuration is
-  // shared by the executor's tasks and a FileSystem may write to the one it is given, so each
-  // reader gets a copy.
-  private val rangeReaders: Map[Int, JvmRangeReader] =
-    if (rangeReaderConfs.isEmpty) {
-      Map.empty
-    } else {
-      val user = UserGroupInformation.getCurrentUser
-      rangeReaderConfs.map { case (scanPlanId, conf) =>
-        scanPlanId -> new JvmRangeReader(new Configuration(conf.value.value), user)
-      }
-    }
+  // Built on the task's thread, whose user they capture. Tasks share the broadcast configuration
+  // and a FileSystem may write to its own, so each reader gets a copy.
+  private val rangeReaders = rangeReaderConfs.map { case (scanPlanId, conf) =>
+    scanPlanId -> new JvmRangeReader(new Configuration(conf.value.value))
+  }
 
   private val plan = {
     val conf = SparkEnv.get.conf
@@ -220,13 +210,6 @@ class CometExecIterator(
           nativeLib.releasePlan(createdPlan)
         } catch {
           case releaseFailure: Throwable => failure.addSuppressed(releaseFailure)
-        }
-        rangeReaders.values.foreach { reader =>
-          try {
-            reader.close()
-          } catch {
-            case closeFailure: Throwable => failure.addSuppressed(closeFailure)
-          }
         }
         throw failure
     }

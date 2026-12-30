@@ -115,11 +115,8 @@ class Native extends NativeBase {
   @native def setOutputStream(plan: Long, output: HadoopFileOutput): Unit
 
   /**
-   * Bind the reader through which one Parquet scan of an existing native query plan fetches the
-   * bytes of the files whose scheme is listed in `fs.comet.jvm.schemes`.
-   *
-   * The reader must be registered before the plan is executed. Its native global reference is
-   * released when the plan is released; the caller closes the reader after that.
+   * Bind the reader of a scan that reads through the JVM, before the plan is executed. The caller
+   * closes it once the plan is released.
    *
    * @param plan
    *   the address of the native query plan.

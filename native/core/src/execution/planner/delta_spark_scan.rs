@@ -117,7 +117,7 @@ fn plan_delta_spark_scan(
     check_same_object_store_authority(&spark_partition.partitioned_file)?;
 
     let (object_store_url, object_store_backend, mut files) =
-        planner.prepare_scan_store_and_files(common, &spark_partition, None)?;
+        planner.prepare_scan_store_and_files(common, &spark_partition)?;
 
     // Translate deletion vectors into per-file ParquetAccessPlans so deleted
     // rows are skipped inside the reader (composing, by intersection, with

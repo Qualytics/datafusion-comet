@@ -74,8 +74,7 @@ private[spark] class CometExecRDD(
     // builds this RDD directly, bypassing `CometNativeExec.executeColumnarWithContext`'s own
     // `ctx.hasScanInput` check, so it reports task input metrics without subclassing this RDD.
     reportScanInputMetrics: Boolean = false,
-    // The Hadoop configuration of each native Parquet scan that reads through the JVM, by the
-    // scan operator's plan_id. See `CometNativeScanExec.rangeReaderConf`.
+    // See `CometNativeScanExec.rangeReaderConf`.
     rangeReaderConfs: Map[Int, Broadcast[SerializableConfiguration]] = Map.empty)
     extends RDD[ColumnarBatch](sc, inputRDDs.map(rdd => new OneToOneDependency(rdd))) {
 

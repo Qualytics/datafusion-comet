@@ -896,8 +896,7 @@ private[comet] case class NativeExecContext(
     hasScanInput: Boolean,
     // Like plan data, file paths are sliced onto each task's Partition on the driver.
     @transient perPartitionFilePaths: Array[Seq[String]] = Array.empty,
-    // The Hadoop configuration of each native Parquet scan in the block that reads through the
-    // JVM, by the scan operator's plan_id. See `CometNativeScanExec.rangeReaderConf`.
+    // See `CometNativeScanExec.rangeReaderConf`.
     rangeReaderConfs: Map[Int, Broadcast[SerializableConfiguration]] = Map.empty) {
   // Catch shape divergence (e.g. broadcast scans with different partition counts after DPP
   // filtering) at construction so consumers don't trip ArrayIndexOutOfBoundsException at
@@ -1197,8 +1196,6 @@ abstract class CometNativeExec extends CometExec {
       }
     }
 
-    // Fused scans do not run CometNativeScanExec.doExecuteColumnar either, so the block's tasks
-    // build the JVM range readers of the scans that need one.
     val rangeReaderConfs = sparkPlans.collect { case scan: CometNativeScanExec =>
       scan.rangeReaderConf
     }.flatten

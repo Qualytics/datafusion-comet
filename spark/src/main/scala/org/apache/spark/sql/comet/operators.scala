@@ -30,7 +30,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeSeq, AttributeSet, Coalesce, CodegenObjectFactoryMode, CreateArray, CreateNamedStruct, ExplodeBase, Expression, ExpressionSet, Generator, Inline, LeafExpression, Literal, NamedExpression, SortOrder, Stack, XXH64}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, AggregateMode, Average, CollectList, CollectSet, Complete, Corr, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, AggregateMode, Average, CollectList, CollectSet, Complete, Final, ImperativeAggregate, Mode, Partial, PartialMerge, Percentile, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
@@ -2342,11 +2342,10 @@ trait CometBaseAggregate[T <: BaseAggregateExec] extends CometOperatorSerde[T] {
   /**
    * Whether Spark 4.3, the first release to plan Complete aggregates, also changed the function's
    * result in a way the native version does not match yet. `percentile` interpolates with another
-   * formula (SPARK-57982), which can change the last digit, and `corr` returns NULL for a column
-   * with zero variance where it used to divide by zero (SPARK-58213).
+   * formula (SPARK-57982), which can change the last digit.
    */
   private def differsFromSparkWithComplete(fn: AggregateFunction): Boolean = fn match {
-    case _: Percentile | _: Corr => true
+    case _: Percentile => true
     case _ => false
   }
 

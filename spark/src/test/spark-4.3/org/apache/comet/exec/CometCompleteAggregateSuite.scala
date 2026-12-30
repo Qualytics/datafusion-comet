@@ -169,6 +169,7 @@ class CometCompleteAggregateSuite extends CometTestBase {
       checkComplete(
         """SELECT g, stddev(d), var_pop(d), covar_samp(d, v), regr_slope(d, i), first(i),
           |  last(i) FROM (SELECT /*+ REPARTITION(1) */ * FROM src) GROUP BY g""".stripMargin)
+      checkComplete("SELECT g, corr(d, i), corr(i, 1) FROM t GROUP BY g")
     }
   }
 
@@ -294,12 +295,9 @@ class CometCompleteAggregateSuite extends CometTestBase {
 
   test("functions whose Spark 4.3 results are not matched natively stay in Spark") {
     withInput {
-      Seq("percentile", "corr").zip(Seq("percentile(v, 0.3)", "corr(i, 1)")).foreach {
-        case (name, function) =>
-          checkSparkAnswerAndFallbackReason(
-            s"SELECT g, $function FROM t GROUP BY g",
-            s"Native results can differ from Spark 4.3 for: $name")
-      }
+      checkSparkAnswerAndFallbackReason(
+        "SELECT g, percentile(v, 0.3) FROM t GROUP BY g",
+        "Native results can differ from Spark 4.3 for: percentile")
     }
   }
 
